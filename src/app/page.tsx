@@ -1,6 +1,10 @@
 
 "use client";
-
+import { useDocuments } from "./context/DocumentContext";
+import AuthGuard from "@/components/auth-guard";
+import { auth } from "@/lib/firebase";
+import { useRouter } from "next/navigation";
+import { logOut } from "@/lib/auth";
 import { useMemo, useRef, useState } from "react";
 import {
   Activity,
@@ -57,12 +61,23 @@ const initialNotebooks = [
 const navigation = [
   { label: "Overview", icon: LayoutDashboard },
   { label: "My notebooks", icon: Library },
+  { label: "Documents", icon: FolderOpen },
   { label: "AI assistant", icon: MessageSquare },
   { label: "Learning studio", icon: GraduationCap },
   { label: "Revision center", icon: BrainCircuit },
 ];
 
 export default function Home() {
+  const { addDocuments } = useDocuments();
+  const router = useRouter();
+  const handleLogout = async () => {
+  try {
+    await logOut();
+    router.replace("/login");
+  } catch (error) {
+    console.error("Logout failed:", error);
+  }
+};
   const [activeNav, setActiveNav] = useState("Overview");
   const [search, setSearch] = useState("");
   const [notebooks, setNotebooks] = useState(initialNotebooks);
@@ -97,15 +112,41 @@ export default function Home() {
     ]);
     setNotice(`${title} created successfully`);
   }
+function handleFiles(files: FileList | null) {
+  if (!files || files.length === 0) return;
 
-  function handleFiles(files: FileList | null) {
-    if (!files) return;
+  const MAX_FILE_SIZE = 100 * 1024 * 1024;
 
-    const valid = Array.from(files).filter(
-      (file) => file.size <= 100 * 1024 * 1024
-    );
+  const allowedExtensions = new Set([
+    ".pdf", ".doc", ".docx", ".txt", ".rtf",
+    ".odt", ".md", ".ppt", ".pptx", ".odp",
+    ".xls", ".xlsx", ".csv", ".tsv", ".ods",
+    ".jpg", ".jpeg", ".png", ".webp", ".tiff",
+    ".mp3", ".wav", ".m4a", ".aac",
+    ".mp4", ".mov", ".webm",
+    ".html", ".json", ".xml",
+  ]);
 
-    const rejected = files.length - valid.length;
+  const valid: File[] = [];
+  let oversized = 0;
+  let unsupported = 0;
+
+  Array.from(files).forEach((file) => {
+    const extension = file.name
+      .slice(file.name.lastIndexOf("."))
+      .toLowerCase();
+
+    if (file.size > MAX_FILE_SIZE) {
+      oversized++;
+    } else if (!allowedExtensions.has(extension)) {
+      unsupported++;
+    } else {
+      valid.push(file);
+    }
+  });
+
+  if (valid.length > 0) {
+    addDocuments(valid);
 
     setSelectedFiles((current) => [
       ...current,
@@ -113,12 +154,24 @@ export default function Home() {
     ]);
 
     setShowUpload(true);
-    setNotice(
-      rejected
-        ? `${rejected} file(s) exceeded the 100 MB limit`
-        : `${valid.length} file(s) selected`
-    );
   }
+
+  const messages = [];
+
+  if (valid.length > 0) {
+    messages.push(`${valid.length} file(s) selected`);
+  }
+
+  if (oversized > 0) {
+    messages.push(`${oversized} file(s) exceeded 100 MB`);
+  }
+
+  if (unsupported > 0) {
+    messages.push(`${unsupported} unsupported file(s)`);
+  }
+
+  setNotice(messages.join(" • "));
+}
 
   const SidebarContent = () => (
     <div className="flex h-full flex-col">
@@ -157,30 +210,30 @@ export default function Home() {
         Workspace
       </div>
 
-      <nav className="space-y-1 px-3">
-        {navigation.map(({ label, icon: Icon }) => (
-          <button
-            key={label}
-            onClick={() => {
-              setActiveNav(label);
-              setMobileMenu(false);
-            }}
-            className={`flex w-full items-center gap-3 rounded-xl px-4 py-3 text-sm font-medium transition ${
-              activeNav === label
-                ? "bg-indigo-50 text-indigo-700"
-                : "text-slate-500 hover:bg-slate-50 hover:text-slate-900"
-            }`}
-          >
-            <Icon size={19} />
-            {label}
-            {label === "AI assistant" && (
-              <span className="ml-auto rounded-full bg-indigo-100 px-2 py-0.5 text-[10px] font-bold text-indigo-700">
-                AI
-              </span>
-            )}
-          </button>
-        ))}
-      </nav>
+    
+<nav className="space-y-1 px-3">
+  {navigation.map(({ label, icon: Icon }) => (
+    <button
+      key={label}
+      onClick={() => {
+        setActiveNav(label);
+        setMobileMenu(false);
+
+        if (label === "Documents") {
+          router.push("/documents");
+        }
+      }}
+      className={`flex w-full items-center gap-3 rounded-xl px-4 py-3 text-sm font-medium transition ${
+        activeNav === label
+          ? "bg-indigo-50 text-indigo-700"
+          : "text-slate-500 hover:bg-slate-50 hover:text-slate-900"
+      }`}
+    >
+      <Icon size={19} />
+      {label}
+    </button>
+  ))}
+</nav>
 
       <div className="px-6 pb-3 pt-9 text-[10px] font-bold uppercase tracking-[0.16em] text-slate-400">
         Personal
@@ -221,6 +274,7 @@ export default function Home() {
   );
 
   return (
+  <AuthGuard>
     <div className="min-h-screen bg-[#f7f8fc] text-slate-900">
       <aside className="fixed inset-y-0 left-0 z-30 hidden w-[260px] border-r border-slate-200/80 bg-white lg:block">
         <SidebarContent />
@@ -268,9 +322,29 @@ export default function Home() {
               />
               <span className="text-[10px] text-slate-400">/</span>
             </div>
-            <div className="flex h-9 w-9 items-center justify-center rounded-full bg-indigo-100 text-xs font-bold text-indigo-700">
-              KF
-            </div>
+            <div className="flex items-center gap-3">
+  <div className="flex items-center gap-3">
+  <div className="hidden text-right sm:block">
+    <p className="text-xs font-semibold text-slate-800">
+      {auth.currentUser?.displayName || "KnowFlow User"}
+    </p>
+    <p className="text-[10px] text-slate-400">
+      {auth.currentUser?.email}
+    </p>
+  </div>
+
+  <div className="flex h-9 w-9 items-center justify-center rounded-full bg-indigo-100 text-xs font-bold text-indigo-700">
+    {auth.currentUser?.displayName?.charAt(0)?.toUpperCase() || "U"}
+  </div>
+</div>
+
+  <button
+    onClick={handleLogout}
+    className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-600 transition hover:bg-red-50 hover:text-red-600"
+  >
+    Logout
+  </button>
+</div>
           </div>
         </header>
 
@@ -600,6 +674,7 @@ export default function Home() {
           </button>
         </div>
       )}
-    </div>
+        </div>
+  </AuthGuard>
   );
 }

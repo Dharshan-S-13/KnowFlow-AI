@@ -9,6 +9,7 @@ import {
 } from "firebase/auth";
 
 import { auth } from "@/lib/firebase";
+import { createUserProfile } from "@/lib/user-profile";
 
 const googleProvider = new GoogleAuthProvider();
 
@@ -27,6 +28,8 @@ export async function signUpWithEmail(
     displayName: name,
   });
 
+  await createUserProfile(credential.user);
+
   return credential.user;
 }
 
@@ -40,11 +43,16 @@ export async function signInWithEmail(
     password
   );
 
+  await createUserProfile(credential.user);
+
   return credential.user;
 }
 
 export async function signInWithGoogle() {
   const credential = await signInWithPopup(auth, googleProvider);
+
+  await createUserProfile(credential.user);
+
   return credential.user;
 }
 
