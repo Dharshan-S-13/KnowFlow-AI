@@ -221,6 +221,8 @@ function handleFiles(files: FileList | null) {
 
         if (label === "Documents") {
           router.push("/documents");
+        } else if (label === "AI assistant") {
+          router.push("/assistant");
         }
       }}
       className={`flex w-full items-center gap-3 rounded-xl px-4 py-3 text-sm font-medium transition ${
@@ -529,13 +531,13 @@ function handleFiles(files: FileList | null) {
                     onClick={() => {
                       if (label === "Upload files") {
                         fileInput.current?.click();
+                      } else if (label === "AI assistant") {
+                        router.push("/assistant");
                       } else {
                         setActiveNav(
-                          label === "AI assistant"
-                            ? "AI assistant"
-                            : label === "Start revision"
-                              ? "Revision center"
-                              : "Learning studio"
+                          label === "Start revision"
+                            ? "Revision center"
+                            : "Learning studio"
                         );
                         setNotice(`${label} selected`);
                       }
