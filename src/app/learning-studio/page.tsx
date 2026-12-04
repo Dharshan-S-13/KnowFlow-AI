@@ -14,11 +14,15 @@ import {
   LoaderCircle,
   RefreshCw,
   Sparkles,
+  Upload,
+  X,
 } from "lucide-react";
 import AuthGuard from "@/components/auth-guard";
 import { useDocuments } from "../context/DocumentContext";
+import { useRef } from "react";
 
 type NotesMode = "quick" | "detailed";
+type SourceMode = "library" | "upload";
 
 const NOTES_LANGUAGE = "en";
 const MAX_PDF_SIZE_BYTES = 100 * 1024 * 1024;
@@ -123,6 +127,8 @@ export default function LearningStudioPage() {
   );
 
   const [selectedDocumentId, setSelectedDocumentId] = useState("");
+  const [sourceMode, setSourceMode] = useState<SourceMode>("library");
+  const [uploadedPdf, setUploadedPdf] = useState<File | null>(null);
   const [mode, setMode] = useState<NotesMode>("quick");
   const [notes, setNotes] = useState<string | null>(null);
   const [generatedMode, setGeneratedMode] = useState<NotesMode | null>(null);
@@ -130,11 +136,19 @@ export default function LearningStudioPage() {
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copyLabel, setCopyLabel] = useState("Copy notes");
+  const pdfInputRef = useRef<HTMLInputElement>(null);
 
   const selectedDocument =
     pdfDocuments.find((document) => document.id === selectedDocumentId) ??
     pdfDocuments[0] ??
     null;
+  const selectedFile =
+    sourceMode === "upload" ? uploadedPdf : selectedDocument?.file ?? null;
+
+  const formatFileSize = (size: number) =>
+    size >= 1024 * 1024
+      ? `${(size / (1024 * 1024)).toFixed(1)} MB`
+      : `${(size / 1024).toFixed(1)} KB`;
 
   function clearGeneratedNotes() {
     setNotes(null);
@@ -149,15 +163,15 @@ export default function LearningStudioPage() {
       return;
     }
 
-    const file = selectedDocument?.file;
-    if (!selectedDocument) {
+    const file = selectedFile;
+    if (sourceMode === "library" && !selectedDocument) {
       setError("Choose a PDF from your document library first.");
       return;
     }
     if (!file) {
-      setError(
-        "This PDF's original file is not available in this browser session. Re-upload it from the Documents Library to generate notes.",
-      );
+      setError(sourceMode === "upload"
+        ? "Choose a PDF to upload before generating notes."
+        : "This PDF's original file is not available in this browser session. Re-upload it from the Documents Library to generate notes.");
       return;
     }
     if (file.size > MAX_PDF_SIZE_BYTES) {
@@ -224,6 +238,36 @@ export default function LearningStudioPage() {
     }
   }
 
+  function handlePdfSelection(file: File | undefined) {
+    if (!file) {
+      return;
+    }
+
+    const isPdf =
+      file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
+    if (!isPdf) {
+      setError("That file isn't a PDF. Choose a PDF document and try again.");
+      return;
+    }
+    if (file.size > MAX_PDF_SIZE_BYTES) {
+      setError("PDF files must be 100 MB or smaller.");
+      return;
+    }
+
+    setUploadedPdf(file);
+    setSourceMode("upload");
+    clearGeneratedNotes();
+  }
+
+  function removeUploadedPdf() {
+    setUploadedPdf(null);
+    setSourceMode("library");
+    clearGeneratedNotes();
+    if (pdfInputRef.current) {
+      pdfInputRef.current.value = "";
+    }
+  }
+
   async function copyNotes() {
     if (!notes) {
       return;
@@ -258,8 +302,8 @@ export default function LearningStudioPage() {
                 Turn a PDF into study notes.
               </h1>
               <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-500">
-                Choose a document from your library and build source-grounded
-                notes you can revise or copy.
+                Choose a library document or upload a PDF, then build
+                source-grounded notes you can revise or copy.
               </p>
             </div>
           </header>
@@ -278,13 +322,49 @@ export default function LearningStudioPage() {
                 </div>
               </div>
 
-              <label
-                htmlFor="learning-document"
-                className="mb-2 block text-sm font-semibold text-slate-700"
-              >
+              <span className="mb-2 block text-sm font-semibold text-slate-700">
                 Source document
-              </label>
-              {pdfDocuments.length > 0 ? (
+              </span>
+              <div className="mb-3 grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  aria-pressed={sourceMode === "library"}
+                  disabled={isLoading}
+                  onClick={() => {
+                    setSourceMode("library");
+                    clearGeneratedNotes();
+                  }}
+                  className={`min-h-10 rounded-lg border px-3 text-xs font-semibold transition ${
+                    sourceMode === "library"
+                      ? "border-indigo-300 bg-indigo-50 text-indigo-700"
+                      : "border-slate-200 text-slate-600 hover:bg-slate-50"
+                  }`}
+                >
+                  Document library
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={sourceMode === "upload"}
+                  disabled={isLoading}
+                  onClick={() => {
+                    setSourceMode("upload");
+                    clearGeneratedNotes();
+                    pdfInputRef.current?.click();
+                  }}
+                  className={`min-h-10 rounded-lg border px-3 text-xs font-semibold transition ${
+                    sourceMode === "upload"
+                      ? "border-indigo-300 bg-indigo-50 text-indigo-700"
+                      : "border-slate-200 text-slate-600 hover:bg-slate-50"
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <Upload size={14} />
+                    Upload PDF
+                  </span>
+                </button>
+              </div>
+
+              {sourceMode === "library" && pdfDocuments.length > 0 ? (
                 <select
                   id="learning-document"
                   value={selectedDocument?.id ?? ""}
@@ -302,7 +382,7 @@ export default function LearningStudioPage() {
                     </option>
                   ))}
                 </select>
-              ) : (
+              ) : sourceMode === "library" ? (
                 <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-4">
                   <p className="text-sm font-semibold text-slate-700">
                     No PDFs in your library
@@ -318,9 +398,62 @@ export default function LearningStudioPage() {
                     Open Documents Library
                   </Link>
                 </div>
+              ) : uploadedPdf ? (
+                <div className="flex items-center gap-3 rounded-xl border border-indigo-100 bg-indigo-50/60 p-3">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-white text-indigo-600">
+                    <FileText size={19} />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-sm font-semibold text-slate-800">
+                      {uploadedPdf.name}
+                    </p>
+                    <p className="mt-1 text-xs text-slate-500">
+                      {formatFileSize(uploadedPdf.size)}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => pdfInputRef.current?.click()}
+                    disabled={isLoading}
+                    className="rounded-lg p-2 text-slate-500 transition hover:bg-white hover:text-indigo-700 disabled:opacity-50"
+                    aria-label="Replace selected PDF"
+                    title="Replace PDF"
+                  >
+                    <RefreshCw size={16} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={removeUploadedPdf}
+                    disabled={isLoading}
+                    className="rounded-lg p-2 text-slate-500 transition hover:bg-white hover:text-red-600 disabled:opacity-50"
+                    aria-label="Remove selected PDF"
+                    title="Remove PDF"
+                  >
+                    <X size={17} />
+                  </button>
+                </div>
+              ) : (
+                <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-4">
+                  <p className="text-sm font-semibold text-slate-700">
+                    Choose a PDF to upload
+                  </p>
+                  <p className="mt-1 text-xs leading-5 text-slate-500">
+                    PDF files up to 100 MB. The file is processed for this
+                    request and not stored permanently.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => pdfInputRef.current?.click()}
+                    disabled={isLoading}
+                    className="mt-3 inline-flex min-h-10 items-center gap-2 rounded-lg bg-white px-3 text-sm font-semibold text-indigo-600 shadow-sm ring-1 ring-slate-200 transition hover:bg-indigo-50"
+                  >
+                    <Upload size={15} />
+                    Browse for PDF
+                  </button>
+                </div>
               )}
 
-              {selectedDocument && !selectedDocument.file && (
+              {sourceMode === "library" && selectedDocument && !selectedDocument.file && (
                 <div className="mt-3 flex gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs leading-5 text-amber-800">
                   <AlertCircle size={16} className="mt-0.5 shrink-0" />
                   <p>
@@ -382,14 +515,14 @@ export default function LearningStudioPage() {
 
               <div className="mt-5 rounded-xl bg-slate-50 p-3 text-xs leading-5 text-slate-500">
                 Notes use extracted PDF text only and include page references
-                where available. Uploaded PDF bytes are processed in memory and
+                where available. PDF files are processed for the request and
                 are not stored permanently.
               </div>
 
               <button
                 type="button"
                 onClick={() => void generateNotes()}
-                disabled={isLoading || !selectedDocument?.file}
+                disabled={isLoading || !selectedFile}
                 className="mt-5 flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {isLoading ? (
@@ -473,20 +606,30 @@ export default function LearningStudioPage() {
                       )}
                     </div>
                     <h3 className="mt-5 font-semibold text-slate-800">
-                      {pdfDocuments.length
+                      {selectedFile
                         ? "Ready when you are"
                         : "Start with a PDF"}
                     </h3>
                     <p className="mt-2 max-w-sm text-sm leading-6 text-slate-500">
-                      {pdfDocuments.length
+                      {selectedFile
                         ? "Choose Quick Notes or Detailed Notes, then generate a source-grounded study guide."
-                        : "Upload a text-based PDF to your document library. Scanned image PDFs are not supported yet."}
+                        : "Choose a PDF from your library or upload one here. Scanned image PDFs are not supported yet."}
                     </p>
                   </div>
                 )}
               </div>
             </section>
           </div>
+          <input
+            ref={pdfInputRef}
+            type="file"
+            accept="application/pdf,.pdf"
+            className="hidden"
+            onChange={(event) => {
+              handlePdfSelection(event.currentTarget.files?.[0]);
+              event.currentTarget.value = "";
+            }}
+          />
         </div>
       </main>
     </AuthGuard>

@@ -468,6 +468,40 @@ class PdfChatTests(unittest.TestCase):
         detailed_prompt = gemini.call_args_list[1].args[0]
         self.assertIn("comprehensive, structured", detailed_prompt[0]["content"])
 
+    def test_learning_studio_accepts_direct_multipart_pdf_upload(self) -> None:
+        pdf = self._create_pdf("Direct upload source content.") + b" " * (
+            5 * 1024 * 1024
+        )
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main,
+            "_generate_with_gemini",
+            return_value="- Direct upload note [PDF page 1].",
+        ) as gemini:
+            response = self._post_study_notes(pdf, mode="quick")
+
+        self.assertGreater(len(pdf), 4 * 1024 * 1024)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Direct upload note", response.json()["notes"])
+        gemini.assert_called_once()
+
+    def test_learning_studio_preserves_quota_error_detail(self) -> None:
+        quota_error = main.ProviderError(
+            "quota exceeded",
+            quota_type="requests_per_day",
+            api_code=429,
+            api_status="RESOURCE_EXHAUSTED",
+        )
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main,
+            "_generate_with_gemini",
+            side_effect=quota_error,
+        ):
+            response = self._post_study_notes(self._create_pdf(), mode="detailed")
+
+        self.assertEqual(response.status_code, 429)
+        self.assertIn("requests-per-day quota is exhausted", response.json()["detail"])
+        self.assertIn("daily quota to reset", response.json()["detail"])
+
     def test_learning_studio_batches_large_pdf_notes(self) -> None:
         pages = [
             (page, f"Chapter {page} concept. " + "source detail, " * 110)
