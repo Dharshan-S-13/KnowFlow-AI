@@ -1,16 +1,20 @@
+import asyncio
 import json
 import os
 import unittest
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import Mock, call, patch
 
 import httpx
 import main
 from fastapi.testclient import TestClient
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 
-class DualVerificationTests(unittest.TestCase):
+class GeminiChatTests(unittest.TestCase):
     def setUp(self) -> None:
         self.client = TestClient(main.app)
 
@@ -38,79 +42,218 @@ class DualVerificationTests(unittest.TestCase):
             override=False,
         )
 
-    def test_ollama_answer_is_reviewed_and_corrected_by_gemini(self) -> None:
-        review = main.GeminiReview(
-            feedback="The draft missed an important qualification.",
-            corrected_answer="Corrected final answer.",
-        )
+    def test_chat_uses_gemini_and_preserves_history(self) -> None:
+        history = [
+            {"role": "user", "content": "Earlier question"},
+            {"role": "assistant", "content": "Earlier answer"},
+        ]
         with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
             main,
-            "_generate_with_ollama",
-            new=AsyncMock(return_value="Original Ollama answer."),
-        ) as ollama, patch.object(
-            main,
-            "_review_with_gemini",
-            return_value=review,
+            "_generate_with_gemini",
+            return_value="Gemini answer.",
         ) as gemini:
-            response = self.client.post("/chat", json={"message": "Question"})
+            response = self.client.post(
+                "/chat",
+                json={"message": "Follow-up", "history": history},
+            )
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
             response.json(),
             {
-                "reply": "Corrected final answer.",
-                "original_reply": "Original Ollama answer.",
-                "verification_status": "verified",
-                "verification_feedback": "The draft missed an important qualification.",
-                "providers_used": ["ollama", "gemini"],
-                "model": main.OLLAMA_MODEL,
-                "provider": "ollama",
+                "reply": "Gemini answer.",
+                "provider_used": "gemini",
+                "provider": "gemini",
+                "model": "gemini-3.5-flash-lite",
             },
         )
-        ollama.assert_awaited_once()
-        gemini.assert_called_once_with("Question", "Original Ollama answer.")
+        gemini.assert_called_once_with(
+            history + [{"role": "user", "content": "Follow-up"}]
+        )
 
-    def test_missing_gemini_key_returns_ollama_answer_unverified(self) -> None:
-        with patch.object(main, "GEMINI_API_KEY", ""), patch.object(
-            main,
-            "_generate_with_ollama",
-            new=AsyncMock(return_value="Original Ollama answer."),
-        ), patch.object(main, "_review_with_gemini") as gemini:
-            response = self.client.post("/chat", json={"message": "Question"})
-
-        self.assertEqual(response.status_code, 200)
-        body = response.json()
-        self.assertEqual(body["reply"], "Original Ollama answer.")
-        self.assertEqual(body["original_reply"], "Original Ollama answer.")
-        self.assertEqual(body["verification_status"], "not_verified")
-        self.assertIn("Not verified by Gemini", body["verification_feedback"])
-        self.assertEqual(body["providers_used"], ["ollama"])
-        gemini.assert_not_called()
-
-    def test_gemini_failure_returns_ollama_answer_unverified(self) -> None:
+    def test_chat_uses_gemini_for_legacy_mode_values(self) -> None:
         with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
             main,
-            "_generate_with_ollama",
-            new=AsyncMock(return_value="Original Ollama answer."),
-        ), patch.object(
-            main,
-            "_review_with_gemini",
-            side_effect=main.ProviderError(
-                "request failed",
-                error_type="APIError",
-                error_message="Mocked review failure.",
-            ),
-        ):
-            response = self.client.post("/chat", json={"message": "Question"})
+            "_generate_with_gemini",
+            return_value="Gemini answer.",
+        ) as gemini:
+            response = self.client.post(
+                "/chat",
+                json={"message": "Question", "mode": "DUAL_VERIFICATION"},
+            )
 
         self.assertEqual(response.status_code, 200)
-        body = response.json()
-        self.assertEqual(body["reply"], "Original Ollama answer.")
-        self.assertEqual(body["verification_status"], "not_verified")
-        self.assertIn("Not verified by Gemini", body["verification_feedback"])
-        self.assertEqual(body["providers_used"], ["ollama"])
+        self.assertEqual(response.json()["provider_used"], "gemini")
+        gemini.assert_called_once()
 
-    def test_gemini_api_error_is_logged_safely_and_falls_back_to_ollama(self) -> None:
+    def test_chat_fails_clearly_when_key_is_missing(self) -> None:
+        with patch.object(main, "GEMINI_API_KEY", ""), patch.object(
+            main,
+            "_generate_with_gemini",
+        ) as gemini:
+            response = self.client.post("/chat", json={"message": "Question"})
+
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("GEMINI_API_KEY is not configured", response.json()["detail"])
+        gemini.assert_not_called()
+
+    def test_chat_returns_a_gateway_error_on_gemini_failure(self) -> None:
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main,
+            "_generate_with_gemini",
+            side_effect=main.ProviderError("timed out"),
+        ) as gemini:
+            response = self.client.post("/chat", json={"message": "Question"})
+
+        self.assertEqual(response.status_code, 504)
+        self.assertIn("Gemini could not generate an answer", response.json()["detail"])
+        gemini.assert_called_once()
+
+    def test_health_reports_configuration_without_calling_gemini(self) -> None:
+        with patch.object(main, "GEMINI_API_KEY", ""):
+            response = self.client.get("/health")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {"status": "ok", "gemini_configured": False},
+        )
+
+    def test_gemini_sdk_receives_fixed_model_and_timeout(self) -> None:
+        fake_client = Mock()
+        fake_client.models.generate_content.return_value = SimpleNamespace(text="Answer")
+
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main.genai,
+            "Client",
+            return_value=fake_client,
+        ) as create_client:
+            answer = main._generate_gemini_content("Question")
+
+        self.assertEqual(answer, "Answer")
+        self.assertEqual(create_client.call_args.kwargs["api_key"], "test-key")
+        options = create_client.call_args.kwargs["http_options"]
+        self.assertEqual(options.timeout, int(main.GEMINI_TIMEOUT_SECONDS * 1000))
+        self.assertEqual(options.retry_options.attempts, 1)
+        request = fake_client.models.generate_content.call_args.kwargs
+        self.assertEqual(request["model"], "gemini-3.5-flash-lite")
+        self.assertEqual(request["contents"], "Question")
+        fake_client.close.assert_called_once()
+
+    def test_temporary_gemini_error_retries_then_succeeds(self) -> None:
+        fake_client = Mock()
+        fake_client.models.generate_content.side_effect = [
+            main.genai_errors.APIError(
+                503,
+                {"status": "UNAVAILABLE", "message": "Model temporarily unavailable."},
+            ),
+            main.genai_errors.APIError(
+                503,
+                {"status": "UNAVAILABLE", "message": "Model still unavailable."},
+            ),
+            SimpleNamespace(text="Recovered answer."),
+        ]
+
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main.genai,
+            "Client",
+            return_value=fake_client,
+        ), patch.object(main.time, "sleep") as sleep:
+            answer = main._generate_gemini_content("Question")
+
+        self.assertEqual(answer, "Recovered answer.")
+        self.assertEqual(fake_client.models.generate_content.call_count, 3)
+        self.assertEqual(
+            sleep.call_args_list,
+            [
+                call(main.GEMINI_RETRY_BASE_DELAY_SECONDS),
+                call(main.GEMINI_RETRY_BASE_DELAY_SECONDS * 2),
+            ],
+        )
+
+    def test_minute_quota_error_respects_retry_after_header(self) -> None:
+        quota_error = main.genai_errors.APIError(
+            429,
+            {
+                "status": "RESOURCE_EXHAUSTED",
+                "message": "Quota exceeded.",
+                "details": [
+                    {
+                        "quotaId": "GenerateRequestsPerMinutePerProjectPerModel",
+                    }
+                ],
+            },
+            response=httpx.Response(
+                429,
+                headers={"Retry-After": "2.5"},
+                request=httpx.Request("POST", "https://example.test"),
+            ),
+        )
+        fake_client = Mock()
+        fake_client.models.generate_content.side_effect = [
+            quota_error,
+            SimpleNamespace(text="Recovered answer."),
+        ]
+
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main.genai,
+            "Client",
+            return_value=fake_client,
+        ), patch.object(main.time, "sleep") as sleep:
+            answer = main._generate_gemini_content("Question")
+
+        self.assertEqual(answer, "Recovered answer.")
+        self.assertEqual(fake_client.models.generate_content.call_count, 2)
+        sleep.assert_called_once_with(2.5)
+        self.assertEqual(main._gemini_quota_type(quota_error), "requests_per_minute")
+
+    def test_daily_quota_error_is_not_retried(self) -> None:
+        daily_quota_error = main.genai_errors.APIError(
+            429,
+            {
+                "status": "RESOURCE_EXHAUSTED",
+                "message": "Quota exceeded.",
+                "details": [
+                    {
+                        "quotaMetric": "generativelanguage.googleapis.com/"
+                        "generate_content_free_tier_requests",
+                        "quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier",
+                    }
+                ],
+            },
+        )
+        fake_client = Mock()
+        fake_client.models.generate_content.side_effect = daily_quota_error
+
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main.genai,
+            "Client",
+            return_value=fake_client,
+        ), patch.object(main.time, "sleep") as sleep:
+            with self.assertRaises(main.ProviderError) as raised:
+                main._generate_gemini_content("Question")
+
+        self.assertEqual(raised.exception.reason, "quota exceeded")
+        self.assertEqual(raised.exception.quota_type, "requests_per_day")
+        self.assertEqual(fake_client.models.generate_content.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_tokens_per_minute_quota_is_classified(self) -> None:
+        quota_error = main.genai_errors.APIError(
+            429,
+            {
+                "status": "RESOURCE_EXHAUSTED",
+                "details": [
+                    {
+                        "quotaId": "GenerateContentInputTokensPerModelPerMinute",
+                    }
+                ],
+            },
+        )
+
+        self.assertEqual(main._gemini_quota_type(quota_error), "tokens_per_minute")
+
+    def test_gemini_errors_do_not_expose_api_key(self) -> None:
         api_key = "mocked-secret-key"
         fake_client = Mock()
         fake_client.models.generate_content.side_effect = main.genai_errors.APIError(
@@ -119,161 +262,377 @@ class DualVerificationTests(unittest.TestCase):
         )
 
         with patch.object(main, "GEMINI_API_KEY", api_key), patch.object(
-            main,
-            "_generate_with_ollama",
-            new=AsyncMock(return_value="Original Ollama answer."),
-        ), patch.object(
             main.genai,
             "Client",
             return_value=fake_client,
-        ), self.assertLogs("knowflow.ai", level="WARNING") as captured:
-            response = self.client.post("/chat", json={"message": "Question"})
-
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["reply"], "Original Ollama answer.")
-        log_output = "\n".join(captured.output)
-        self.assertIn("authentication error", log_output)
-        self.assertIn("APIError", log_output)
-        self.assertIn("Credential rejected", log_output)
-        self.assertNotIn(api_key, log_output)
-        fake_client.models.generate_content.assert_called_once()
-
-    def test_temporary_gemini_error_retries_and_then_succeeds(self) -> None:
-        fake_client = Mock()
-        fake_client.models.generate_content.side_effect = [
-            main.genai_errors.APIError(
-                503,
-                {"status": "UNAVAILABLE", "message": "This model is currently experiencing high demand."},
-            ),
-            SimpleNamespace(
-                text=json.dumps(
-                    {
-                        "feedback": "Reviewed successfully.",
-                        "corrected_answer": "Reviewed answer.",
-                    }
-                )
-            ),
-        ]
-
-        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
-            main.genai,
-            "Client",
-            return_value=fake_client,
-        ), patch.object(main.time, "sleep") as sleep:
-            review = main._review_with_gemini("Question", "Ollama answer")
-
-        self.assertEqual(review.corrected_answer, "Reviewed answer.")
-        self.assertEqual(fake_client.models.generate_content.call_count, 2)
-        sleep.assert_called_once_with(main.GEMINI_RETRY_BASE_DELAY_SECONDS)
-
-    def test_exhausted_gemini_retries_fall_back_to_ollama(self) -> None:
-        fake_client = Mock()
-        temporary_error = main.genai_errors.APIError(
-            503,
-            {"status": "UNAVAILABLE", "message": "This model is currently experiencing high demand."},
-        )
-        fake_client.models.generate_content.side_effect = [
-            temporary_error,
-            temporary_error,
-            temporary_error,
-        ]
-
-        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
-            main,
-            "_generate_with_ollama",
-            new=AsyncMock(return_value="Original Ollama answer."),
-        ), patch.object(
-            main.genai,
-            "Client",
-            return_value=fake_client,
-        ), patch.object(main.time, "sleep") as sleep:
-            response = self.client.post("/chat", json={"message": "Question"})
-
-        self.assertEqual(response.status_code, 200)
-        body = response.json()
-        self.assertEqual(body["reply"], "Original Ollama answer.")
-        self.assertEqual(body["original_reply"], "Original Ollama answer.")
-        self.assertEqual(body["verification_status"], "not_verified")
-        self.assertEqual(body["providers_used"], ["ollama"])
-        self.assertEqual(fake_client.models.generate_content.call_count, 3)
-        self.assertEqual(
-            [call.args[0] for call in sleep.call_args_list],
-            [
-                main.GEMINI_RETRY_BASE_DELAY_SECONDS,
-                main.GEMINI_RETRY_BASE_DELAY_SECONDS * 2,
-            ],
-        )
-
-    def test_gemini_error_categories_are_distinguished(self) -> None:
-        cases = (
-            (main.genai_errors.APIError(401, {"status": "UNAUTHENTICATED"}), "authentication error"),
-            (main.genai_errors.APIError(400, {"message": "API key not valid"}), "authentication error"),
-            (main.genai_errors.APIError(429, {"message": "Invalid API key"}), "authentication error"),
-            (main.genai_errors.APIError(403, {"status": "PERMISSION_DENIED"}), "permission error"),
-            (main.genai_errors.APIError(404, {"status": "NOT_FOUND"}), "invalid model"),
-            (main.genai_errors.APIError(429, {"status": "RESOURCE_EXHAUSTED"}), "quota exceeded"),
-            (httpx.ConnectError("connection refused"), "network error"),
-            (httpx.TimeoutException("request timed out"), "timed out"),
-        )
-
-        for error, expected_reason in cases:
-            with self.subTest(reason=expected_reason):
-                self.assertEqual(main._classify_gemini_error(error), expected_reason)
-                if expected_reason in {
-                    "authentication error",
-                    "permission error",
-                    "invalid model",
-                }:
-                    self.assertFalse(main._is_retryable_gemini_error(error))
-
-    def test_ollama_failure_does_not_use_gemini_as_generator(self) -> None:
-        with patch.object(
-            main,
-            "_generate_with_ollama",
-            new=AsyncMock(side_effect=main.ProviderError("request timed out")),
-        ), patch.object(main, "_review_with_gemini") as gemini:
+        ):
             response = self.client.post("/chat", json={"message": "Question"})
 
         self.assertEqual(response.status_code, 503)
-        self.assertIn("Ollama", response.json()["detail"])
-        gemini.assert_not_called()
+        self.assertNotIn(api_key, response.text)
 
-    def test_gemini_sdk_receives_question_and_ollama_answer(self) -> None:
-        fake_client = Mock()
-        fake_client.models.generate_content.return_value = SimpleNamespace(
-            text=json.dumps(
+
+class PdfChatTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.client = TestClient(main.app)
+
+    @staticmethod
+    def _create_pdf(text: str | None = "Text from attached PDF") -> bytes:
+        writer = PdfWriter()
+        page = writer.add_blank_page(width=612, height=792)
+        if text:
+            font = DictionaryObject(
                 {
-                    "feedback": "The answer is accurate.",
-                    "corrected_answer": "Reviewed answer.",
+                    NameObject("/Type"): NameObject("/Font"),
+                    NameObject("/Subtype"): NameObject("/Type1"),
+                    NameObject("/BaseFont"): NameObject("/Helvetica"),
                 }
             )
+            font_reference = writer._add_object(font)
+            page[NameObject("/Resources")] = DictionaryObject(
+                {
+                    NameObject("/Font"): DictionaryObject(
+                        {NameObject("/F1"): font_reference}
+                    )
+                }
+            )
+            content = DecodedStreamObject()
+            content.set_data(
+                f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode("ascii")
+            )
+            page[NameObject("/Contents")] = writer._add_object(content)
+
+        output = BytesIO()
+        writer.write(output)
+        return output.getvalue()
+
+    def _post_pdf(
+        self,
+        content: bytes,
+        filename: str = "notes.pdf",
+        message: str = "Summarize this document.",
+        history: list[dict[str, str]] | None = None,
+    ):
+        return self.client.post(
+            "/chat/with-pdf",
+            data={
+                "message": message,
+                "history": json.dumps(history or []),
+            },
+            files={"file": (filename, content, "application/pdf")},
         )
 
+    def _post_study_notes(
+        self,
+        content: bytes,
+        mode: str = "quick",
+        language: str = "en",
+    ):
+        return self.client.post(
+            "/learning/study-notes",
+            data={"mode": mode, "language": language},
+            files={"file": ("notes.pdf", content, "application/pdf")},
+        )
+
+    def test_pdf_text_and_history_are_sent_to_gemini_with_page_references(self) -> None:
+        history = [{"role": "user", "content": "What topic should I focus on?"}]
         with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
             main,
-            "GEMINI_MODEL",
-            "gemini-3.8-flash",
-        ), patch.object(
-            main.genai,
-            "Client",
-            return_value=fake_client,
-        ) as create_client:
-            review = main._review_with_gemini(
-                "Original question",
-                "Ollama draft",
+            "_generate_with_gemini",
+            return_value="PDF-based answer.",
+        ) as gemini:
+            response = self._post_pdf(
+                self._create_pdf(),
+                message="Summarize this document.",
+                history=history,
             )
 
-        self.assertEqual(review.feedback, "The answer is accurate.")
-        self.assertEqual(review.corrected_answer, "Reviewed answer.")
-        self.assertEqual(create_client.call_args.kwargs["api_key"], "test-key")
-        options = create_client.call_args.kwargs["http_options"]
-        self.assertEqual(options.timeout, int(main.GEMINI_TIMEOUT_SECONDS * 1000))
-        request = fake_client.models.generate_content.call_args.kwargs
-        self.assertEqual(request["model"], "gemini-3.8-flash")
-        self.assertEqual(request["config"].response_mime_type, "application/json")
-        self.assertIn("Original question", request["contents"])
-        self.assertIn("Ollama draft", request["contents"])
-        fake_client.close.assert_called_once()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["reply"], "PDF-based answer.")
+        self.assertEqual(response.json()["provider_used"], "gemini")
+        self.assertEqual(response.json()["model"], "gemini-3.5-flash-lite")
+        gemini.assert_called_once()
+        messages = gemini.call_args.args[0]
+        self.assertIn("[PDF page 1]", messages[1]["content"])
+        self.assertIn("Text from attached PDF", messages[1]["content"])
+        self.assertIn("What topic should I focus on?", messages[1]["content"])
+        self.assertIn("Never invent facts or page numbers", messages[0]["content"])
+
+    def test_pdf_larger_than_4_mib_is_accepted_by_multipart_upload(self) -> None:
+        pdf = self._create_pdf() + b" " * (5 * 1024 * 1024)
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main,
+            "_generate_with_gemini",
+            return_value="PDF-based answer.",
+        ) as gemini:
+            response = self._post_pdf(pdf)
+
+        self.assertGreater(len(pdf), 4 * 1024 * 1024)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["reply"], "PDF-based answer.")
+        gemini.assert_called_once()
+
+    def test_large_pdf_uses_one_request_with_page_referenced_excerpts(self) -> None:
+        pages = [
+            (1, "First important topic. " * 45),
+            (2, "Second important topic. " * 45),
+            (3, "Third important topic. " * 45),
+        ]
+        with patch.object(main, "_extract_pdf_pages", return_value=pages), patch.object(
+            main,
+            "_generate_with_gemini",
+            return_value="Combined PDF answer.",
+        ) as gemini:
+            response = self._post_pdf(self._create_pdf())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["reply"], "Combined PDF answer.")
+        gemini.assert_called_once()
+        prompt = gemini.call_args.args[0][1]["content"]
+        for page_number in range(1, 4):
+            self.assertIn(f"[PDF page {page_number}]", prompt)
+
+    def test_pdf_question_sends_only_matching_chunks_to_gemini(self) -> None:
+        pages = [
+            (1, "The handbook introduces the company and its history."),
+            (2, "Employees may request remote work two days per week."),
+            (3, "The office cafeteria serves lunch from noon to two."),
+        ]
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main,
+            "_extract_pdf_pages",
+            return_value=pages,
+        ), patch.object(
+            main,
+            "_generate_with_gemini",
+            return_value="Two days per week [PDF page 2].",
+        ) as gemini:
+            response = self._post_pdf(
+                self._create_pdf(),
+                message="How many days of remote work may employees request?",
+            )
+
+        self.assertEqual(response.status_code, 200)
+        gemini.assert_called_once()
+        prompt = gemini.call_args.args[0][1]["content"]
+        self.assertIn("[PDF page 2]", prompt)
+        self.assertIn("two days per week", prompt)
+        self.assertNotIn("company and its history", prompt)
+        self.assertNotIn("cafeteria", prompt)
+
+    def test_pdf_with_no_relevant_text_does_not_use_general_knowledge(self) -> None:
+        pages = [(1, "The annual report describes revenue and operating costs.")]
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main,
+            "_extract_pdf_pages",
+            return_value=pages,
+        ), patch.object(main, "_generate_with_gemini") as gemini:
+            response = self._post_pdf(
+                self._create_pdf(),
+                message="What is the password reset policy?",
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("I couldn't locate information", response.json()["reply"])
+        self.assertIn("won't infer an answer from general knowledge", response.json()["reply"])
+        gemini.assert_not_called()
+
+    def test_learning_studio_generates_quick_and_detailed_notes_from_pdf(self) -> None:
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main,
+            "_generate_with_gemini",
+            side_effect=["- Key concept [PDF page 1].", "## Chapter 1\nDetailed explanation [PDF page 1]."],
+        ) as gemini:
+            quick_response = self._post_study_notes(
+                self._create_pdf("Key concept in the source document."),
+                mode="quick",
+            )
+            detailed_response = self._post_study_notes(
+                self._create_pdf("Key concept in the source document."),
+                mode="detailed",
+            )
+
+        self.assertEqual(quick_response.status_code, 200)
+        self.assertEqual(quick_response.json()["mode"], "quick")
+        self.assertEqual(quick_response.json()["source_pages"], 1)
+        self.assertIn("Key concept", quick_response.json()["notes"])
+        self.assertEqual(detailed_response.status_code, 200)
+        self.assertEqual(detailed_response.json()["mode"], "detailed")
+        self.assertIn("Chapter 1", detailed_response.json()["notes"])
+        self.assertEqual(gemini.call_count, 2)
+
+        quick_prompt = gemini.call_args_list[0].args[0]
+        self.assertIn("concise", quick_prompt[0]["content"])
+        self.assertIn("[PDF page 1]", quick_prompt[1]["content"])
+        self.assertIn("Key concept in the source document.", quick_prompt[1]["content"])
+        detailed_prompt = gemini.call_args_list[1].args[0]
+        self.assertIn("comprehensive, structured", detailed_prompt[0]["content"])
+
+    def test_learning_studio_batches_large_pdf_notes(self) -> None:
+        pages = [
+            (page, f"Chapter {page} concept. " + "source detail, " * 110)
+            for page in range(1, 14)
+        ]
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main,
+            "_extract_pdf_pages",
+            return_value=pages,
+        ), patch.object(
+            main,
+            "_generate_with_gemini",
+            side_effect=["Notes for the first pages.", "Notes for the final pages."],
+        ) as gemini:
+            response = self._post_study_notes(self._create_pdf())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(gemini.call_count, 2)
+        self.assertIn("[PDF page 1]", gemini.call_args_list[0].args[0][1]["content"])
+        self.assertIn("[PDF page 13]", gemini.call_args_list[1].args[0][1]["content"])
+        self.assertIn("Source pages", response.json()["notes"])
+
+    def test_learning_studio_rejects_unsupported_mode_and_language(self) -> None:
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main,
+            "_generate_with_gemini",
+        ) as gemini:
+            mode_response = self._post_study_notes(
+                self._create_pdf(),
+                mode="flashcards",
+            )
+            language_response = self._post_study_notes(
+                self._create_pdf(),
+                language="ta",
+            )
+
+        self.assertEqual(mode_response.status_code, 422)
+        self.assertIn("quick or detailed", mode_response.json()["detail"])
+        self.assertEqual(language_response.status_code, 422)
+        self.assertIn("English only", language_response.json()["detail"])
+        gemini.assert_not_called()
+
+    def test_gemini_failure_returns_an_error_without_fallback(self) -> None:
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main,
+            "_generate_with_gemini",
+            side_effect=main.ProviderError(
+                "quota exceeded",
+                quota_type="requests_per_day",
+                api_code=429,
+                api_status="RESOURCE_EXHAUSTED",
+                retry_after_seconds=86400,
+            ),
+        ) as gemini:
+            response = self._post_pdf(self._create_pdf())
+
+        self.assertEqual(response.status_code, 429)
+        self.assertIn("requests-per-day quota is exhausted", response.json()["detail"])
+        self.assertIn("daily quota to reset", response.json()["detail"])
+        self.assertEqual(response.headers["Retry-After"], "86400")
+        gemini.assert_called_once()
+
+    def test_pdf_chat_fails_when_key_is_missing(self) -> None:
+        with patch.object(main, "GEMINI_API_KEY", ""), patch.object(
+            main,
+            "_generate_with_gemini",
+        ) as gemini:
+            response = self._post_pdf(self._create_pdf())
+
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("GEMINI_API_KEY is not configured", response.json()["detail"])
+        gemini.assert_not_called()
+
+    def test_invalid_pdf_is_rejected_without_calling_gemini(self) -> None:
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main,
+            "_generate_with_gemini",
+        ) as gemini:
+            response = self._post_pdf(b"not a PDF")
+
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("valid, unencrypted PDF", response.json()["detail"])
+        gemini.assert_not_called()
+
+    def test_pdf_without_extractable_text_reports_ocr_limit(self) -> None:
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main,
+            "_generate_with_gemini",
+        ) as gemini:
+            response = self._post_pdf(self._create_pdf(text=None))
+
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("OCR is not supported yet", response.json()["detail"])
+        gemini.assert_not_called()
+
+    def test_oversized_pdf_is_rejected(self) -> None:
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main,
+            "MAX_PDF_SIZE_BYTES",
+            10,
+        ):
+            response = self._post_pdf(b"%PDF-1.7 " + b"x" * 10)
+
+        self.assertEqual(response.status_code, 413)
+        self.assertIn("100 MB or smaller", response.json()["detail"])
+
+    def test_upload_over_100_mib_is_rejected_before_reading(self) -> None:
+        class OversizedUpload:
+            filename = "notes.pdf"
+            content_type = "application/pdf"
+            size = main.MAX_PDF_SIZE_BYTES + 1
+
+            def __init__(self) -> None:
+                self.closed = False
+                self.read_called = False
+
+            async def close(self) -> None:
+                self.closed = True
+
+            async def read(self, size: int = -1) -> bytes:
+                self.read_called = True
+                return b""
+
+        upload = OversizedUpload()
+        with patch.object(main, "GEMINI_API_KEY", "test-key"):
+            with self.assertRaises(main.HTTPException) as raised:
+                asyncio.run(
+                    main.chat_with_pdf(
+                        message="Summarize this document.",
+                        file=upload,
+                        history="[]",
+                    )
+                )
+
+        self.assertEqual(raised.exception.status_code, 413)
+        self.assertEqual(raised.exception.detail, "PDF files must be 100 MB or smaller.")
+        self.assertTrue(upload.closed)
+        self.assertFalse(upload.read_called)
+
+    def test_text_processing_limit_is_not_reported_as_upload_too_large(self) -> None:
+        pages = [(1, "x" * 1_000_000)]
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main,
+            "PDF_MAX_CHUNKS",
+            1,
+        ), patch.object(
+            main,
+            "_extract_pdf_pages",
+            return_value=pages,
+        ), patch.object(main, "_generate_with_gemini") as gemini:
+            response = self._post_pdf(self._create_pdf())
+
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("too much text", response.json()["detail"])
+        gemini.assert_not_called()
+
+    def test_invalid_history_is_rejected(self) -> None:
+        response = self.client.post(
+            "/chat/with-pdf",
+            data={"message": "Question", "history": "not-json"},
+            files={"file": ("notes.pdf", self._create_pdf(), "application/pdf")},
+        )
+
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.json()["detail"], "Chat history must be valid JSON.")
 
 
 if __name__ == "__main__":

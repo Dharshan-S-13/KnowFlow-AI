@@ -63,7 +63,7 @@ const navigation = [
   { label: "My notebooks", icon: Library },
   { label: "Documents", icon: FolderOpen },
   { label: "AI assistant", icon: MessageSquare },
-  { label: "Learning studio", icon: GraduationCap },
+  { label: "Learning Studio", icon: GraduationCap },
   { label: "Revision center", icon: BrainCircuit },
 ];
 
@@ -223,6 +223,8 @@ function handleFiles(files: FileList | null) {
           router.push("/documents");
         } else if (label === "AI assistant") {
           router.push("/assistant");
+        } else if (label === "Learning Studio") {
+          router.push("/learning-studio");
         }
       }}
       className={`flex w-full items-center gap-3 rounded-xl px-4 py-3 text-sm font-medium transition ${
@@ -533,6 +535,8 @@ function handleFiles(files: FileList | null) {
                         fileInput.current?.click();
                       } else if (label === "AI assistant") {
                         router.push("/assistant");
+                      } else if (label === "Create study notes") {
+                        router.push("/learning-studio");
                       } else {
                         setActiveNav(
                           label === "Start revision"

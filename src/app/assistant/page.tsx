@@ -1,7 +1,14 @@
 
 "use client";
 
-import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
+import {
+  ChangeEvent,
+  FormEvent,
+  KeyboardEvent,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import Link from "next/link";
 import {
   AlertCircle,
@@ -9,6 +16,7 @@ import {
   Bot,
   Send,
   Paperclip,
+  X,
   Sparkles,
   MessageSquare,
   Plus,
@@ -22,11 +30,10 @@ type ChatMessage = {
   id: string;
   role: "user" | "assistant";
   content: string;
-  model?: string;
-  originalReply?: string;
-  verificationStatus?: "verified" | "not_verified";
-  verificationFeedback?: string;
+  attachmentName?: string;
 };
+
+const MAX_PDF_SIZE_BYTES = 100 * 1024 * 1024;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -37,7 +44,9 @@ export default function AssistantPage() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [selectedPdf, setSelectedPdf] = useState<File | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const pdfInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -51,66 +60,70 @@ export default function AssistantPage() {
       return;
     }
 
+    const attachment = selectedPdf;
     setMessages((currentMessages) => [
       ...currentMessages,
-      { id: crypto.randomUUID(), role: "user", content: text },
+      {
+        id: crypto.randomUUID(),
+        role: "user",
+        content: text,
+        attachmentName: attachment?.name,
+      },
     ]);
     setMessage("");
     setError(null);
     setIsLoading(true);
 
     try {
-      const response = await fetch("http://127.0.0.1:8000/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: text }),
-      });
+      const history = messages.map(({ role, content }) => ({ role, content }));
+      let requestBody: FormData | string;
+      if (attachment) {
+        const formData = new FormData();
+        formData.append("message", text);
+        formData.append("history", JSON.stringify(history));
+        formData.append("file", attachment);
+        requestBody = formData;
+      } else {
+        requestBody = JSON.stringify({
+          message: text,
+          history,
+        });
+      }
+      const response = await fetch(
+        `http://127.0.0.1:8000/chat${attachment ? "/with-pdf" : ""}`,
+        {
+          method: "POST",
+          ...(typeof requestBody === "string"
+            ? { headers: { "Content-Type": "application/json" } }
+            : {}),
+          body: requestBody,
+        },
+      );
 
       let payload: unknown;
       try {
         payload = await response.json();
       } catch {
-        throw new Error("The local AI returned an unreadable response.");
+        throw new Error("The assistant returned an unreadable response.");
       }
 
       if (!response.ok) {
+        const detail =
+          isRecord(payload) && typeof payload.detail === "string"
+            ? payload.detail
+            : undefined;
         throw new Error(
           response.status >= 500
-            ? "The local AI couldn't respond just now. Check that Ollama is running, then try again."
-            : "Your message couldn't be sent. Please try again.",
+            ? "The assistant couldn't respond just now. Check the backend configuration, then try again."
+            : detail ?? "Your message couldn't be sent. Please try again.",
         );
       }
 
       const reply =
         isRecord(payload) ? payload.reply ?? payload.response : undefined;
       if (typeof reply !== "string" || !reply.trim()) {
-        throw new Error("The local AI returned an unexpected response.");
+        throw new Error("The assistant returned an unexpected response.");
       }
-
-      const model =
-        isRecord(payload) && typeof payload.model === "string"
-          ? payload.model
-          : undefined;
-      const originalReply =
-        isRecord(payload) && typeof payload.original_reply === "string"
-          ? payload.original_reply
-          : reply.trim();
-      const verificationFeedback =
-        isRecord(payload) &&
-        typeof payload.verification_feedback === "string"
-          ? payload.verification_feedback.trim()
-          : "";
-      const providersUsed =
-        isRecord(payload) && Array.isArray(payload.providers_used)
-          ? payload.providers_used
-          : [];
-      const verificationStatus =
-        isRecord(payload) &&
-        payload.verification_status === "verified" &&
-        providersUsed.includes("gemini") &&
-        verificationFeedback
-          ? "verified"
-          : "not_verified";
 
       setMessages((currentMessages) => [
         ...currentMessages,
@@ -118,18 +131,15 @@ export default function AssistantPage() {
           id: crypto.randomUUID(),
           role: "assistant",
           content: reply.trim(),
-          model,
-          originalReply,
-          verificationStatus,
-          verificationFeedback:
-            verificationFeedback ||
-            "Not verified by Gemini. No review feedback was returned.",
         },
       ]);
+      if (attachment) {
+        setSelectedPdf(null);
+      }
     } catch (requestError) {
       setError(
         requestError instanceof TypeError
-          ? "I couldn't connect to the local backend. Check that the backend and Ollama are running, then try again."
+          ? "I couldn't connect to the backend. Check that it is running, then try again."
           : requestError instanceof Error
             ? requestError.message
             : "Something went wrong. Please try sending your message again.",
@@ -146,9 +156,40 @@ export default function AssistantPage() {
     }
   };
 
+  const handlePdfSelection = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = "";
+    if (!file) {
+      return;
+    }
+
+    if (
+      file.type !== "application/pdf" &&
+      !file.name.toLowerCase().endsWith(".pdf")
+    ) {
+      setSelectedPdf(null);
+      setError("Only PDF files can be attached.");
+      return;
+    }
+    if (file.size > MAX_PDF_SIZE_BYTES) {
+      setSelectedPdf(null);
+      setError("PDF files must be 100 MB or smaller.");
+      return;
+    }
+
+    setSelectedPdf(file);
+    setError(null);
+  };
+
+  const formatFileSize = (size: number) =>
+    size >= 1024 * 1024
+      ? `${(size / (1024 * 1024)).toFixed(1)} MB`
+      : `${(size / 1024).toFixed(1)} KB`;
+
   const startNewConversation = () => {
     setMessages([]);
     setMessage("");
+    setSelectedPdf(null);
     setError(null);
   };
 
@@ -221,7 +262,7 @@ export default function AssistantPage() {
         <section className="flex min-w-0 flex-1 flex-col">
 
           {/* Header */}
-          <header className="flex h-16 items-center justify-between border-b border-slate-200 bg-white px-5 sm:px-8">
+          <header className="flex h-16 items-center border-b border-slate-200 bg-white px-5 sm:px-8">
 
             <div className="flex items-center gap-3">
               <div className="rounded-lg bg-indigo-50 p-2 text-indigo-600 md:hidden">
@@ -238,10 +279,6 @@ export default function AssistantPage() {
               </div>
             </div>
 
-            <div className="flex items-center gap-2 rounded-full bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700">
-              <Sparkles size={14} />
-              Local AI
-            </div>
           </header>
 
           {/* Chat Content */}
@@ -352,56 +389,11 @@ export default function AssistantPage() {
                       }`}
                     >
                       {chatMessage.content}
-                      {chatMessage.model && (
-                        <span className="mt-2 block text-xs text-slate-400">
-                          {chatMessage.model}
+                      {chatMessage.attachmentName && (
+                        <span className="mt-2 block text-xs text-indigo-100">
+                          Attached: {chatMessage.attachmentName}
                         </span>
                       )}
-                      {chatMessage.role === "assistant" &&
-                        chatMessage.verificationStatus && (
-                          <div className="mt-4 border-t border-slate-100 pt-3">
-                            <p
-                              className={`flex items-center gap-1.5 text-xs font-semibold ${
-                                chatMessage.verificationStatus === "verified"
-                                  ? "text-emerald-700"
-                                  : "text-amber-700"
-                              }`}
-                            >
-                              {chatMessage.verificationStatus === "verified" ? (
-                                <Sparkles size={14} />
-                              ) : (
-                                <AlertCircle size={14} />
-                              )}
-                              {chatMessage.verificationStatus === "verified"
-                                ? "Verified by Gemini"
-                                : "Gemini verification unavailable"}
-                            </p>
-                            <details className="mt-2 text-xs">
-                              <summary className="cursor-pointer font-semibold text-slate-600 underline decoration-slate-300 underline-offset-2 hover:text-indigo-700">
-                                View original answer and Gemini feedback
-                              </summary>
-                              <div className="mt-3 space-y-3">
-                                <div>
-                                  <p className="font-semibold text-slate-600">
-                                    Original Ollama answer
-                                  </p>
-                                  <p className="mt-1 whitespace-pre-wrap text-slate-500">
-                                    {chatMessage.originalReply ??
-                                      chatMessage.content}
-                                  </p>
-                                </div>
-                                <div>
-                                  <p className="font-semibold text-slate-600">
-                                    Gemini feedback
-                                  </p>
-                                  <p className="mt-1 whitespace-pre-wrap text-slate-500">
-                                    {chatMessage.verificationFeedback}
-                                  </p>
-                                </div>
-                              </div>
-                            </details>
-                          </div>
-                        )}
                     </div>
                   </div>
                 ))}
@@ -439,17 +431,57 @@ export default function AssistantPage() {
                 </p>
               )}
 
+              {selectedPdf && (
+                <div
+                  className="mb-3 flex items-center gap-3 rounded-xl border border-indigo-100 bg-indigo-50 px-3 py-2.5"
+                  role="status"
+                  aria-label="PDF attachment selected"
+                >
+                  <Paperclip
+                    size={17}
+                    className="shrink-0 text-indigo-600"
+                    aria-hidden="true"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-sm font-medium text-slate-800">
+                      {selectedPdf.name}
+                    </p>
+                    <p className="text-xs text-slate-500">
+                      PDF · {formatFileSize(selectedPdf.size)}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isLoading}
+                    onClick={() => setSelectedPdf(null)}
+                    className="rounded-lg p-2 text-slate-500 hover:bg-white hover:text-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+                    aria-label={`Remove ${selectedPdf.name}`}
+                    title="Remove attachment"
+                  >
+                    <X size={17} />
+                  </button>
+                </div>
+              )}
+
               <form
                 onSubmit={(event) => void sendMessage(event)}
                 className="flex items-end gap-3 rounded-2xl border border-slate-200 bg-slate-50 p-3 shadow-sm"
               >
+                <input
+                  ref={pdfInputRef}
+                  type="file"
+                  accept="application/pdf,.pdf"
+                  onChange={handlePdfSelection}
+                  className="sr-only"
+                  aria-label="Choose a PDF to attach"
+                />
                 <button
                   type="button"
-                  className="rounded-lg p-2 text-slate-400 hover:bg-white hover:text-indigo-600"
-                  title="Attach documents"
-                  onClick={() =>
-                    window.alert("Document attachment will be connected next.")
-                  }
+                  disabled={isLoading}
+                  className="rounded-lg p-2 text-slate-400 hover:bg-white hover:text-indigo-600 disabled:cursor-not-allowed disabled:opacity-50"
+                  title="Attach a PDF"
+                  aria-label="Attach a PDF"
+                  onClick={() => pdfInputRef.current?.click()}
                 >
                   <Paperclip size={20} />
                 </button>
