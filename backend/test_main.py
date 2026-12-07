@@ -140,6 +140,35 @@ class GeminiChatTests(unittest.TestCase):
         self.assertEqual(request["contents"], "Question")
         fake_client.close.assert_called_once()
 
+    def test_gemini_sdk_uses_json_mode_for_mind_map_schema(self) -> None:
+        fake_client = Mock()
+        fake_client.models.generate_content.return_value = SimpleNamespace(
+            text='{"central_topic":"Topic","branches":[]}'
+        )
+
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main.genai,
+            "Client",
+            return_value=fake_client,
+        ):
+            main._generate_gemini_content(
+                "Generate a mind map.",
+                response_schema=main._mind_map_response_schema(),
+            )
+
+        config = fake_client.models.generate_content.call_args.kwargs["config"]
+        self.assertEqual(config.response_mime_type, "application/json")
+        self.assertEqual(
+            config.response_schema.required,
+            ["central_topic", "branches"],
+        )
+        self.assertFalse(config.response_schema.additional_properties)
+        branch_schema = config.response_schema.properties["branches"].items
+        self.assertEqual(
+            branch_schema.required,
+            ["title", "details", "children"],
+        )
+
     def test_temporary_gemini_error_retries_then_succeeds(self) -> None:
         fake_client = Mock()
         fake_client.models.generate_content.side_effect = [
@@ -334,6 +363,12 @@ class PdfChatTests(unittest.TestCase):
             files={"file": ("notes.pdf", content, "application/pdf")},
         )
 
+    def _post_learning_tool(self, endpoint: str, content: bytes):
+        return self.client.post(
+            endpoint,
+            files={"file": ("notes.pdf", content, "application/pdf")},
+        )
+
     def test_pdf_text_and_history_are_sent_to_gemini_with_page_references(self) -> None:
         history = [{"role": "user", "content": "What topic should I focus on?"}]
         with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
@@ -441,7 +476,10 @@ class PdfChatTests(unittest.TestCase):
         with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
             main,
             "_generate_with_gemini",
-            side_effect=["- Key concept [PDF page 1].", "## Chapter 1\nDetailed explanation [PDF page 1]."],
+            side_effect=[
+                "- Key concept [PDF page 1].\nSource pages: [PDF page 1]",
+                "## Chapter 1\nDetailed explanation [PDF page 1].",
+            ],
         ) as gemini:
             quick_response = self._post_study_notes(
                 self._create_pdf("Key concept in the source document."),
@@ -454,19 +492,48 @@ class PdfChatTests(unittest.TestCase):
 
         self.assertEqual(quick_response.status_code, 200)
         self.assertEqual(quick_response.json()["mode"], "quick")
-        self.assertEqual(quick_response.json()["source_pages"], 1)
         self.assertIn("Key concept", quick_response.json()["notes"])
+        self.assertNotIn("[PDF page", quick_response.json()["notes"])
+        self.assertNotIn("Source pages", quick_response.json()["notes"])
         self.assertEqual(detailed_response.status_code, 200)
         self.assertEqual(detailed_response.json()["mode"], "detailed")
         self.assertIn("Chapter 1", detailed_response.json()["notes"])
+        self.assertNotIn("[PDF page", detailed_response.json()["notes"])
         self.assertEqual(gemini.call_count, 2)
 
         quick_prompt = gemini.call_args_list[0].args[0]
         self.assertIn("concise", quick_prompt[0]["content"])
-        self.assertIn("[PDF page 1]", quick_prompt[1]["content"])
+        self.assertNotIn("[PDF page", quick_prompt[1]["content"])
+        self.assertNotIn("Source pages", quick_prompt[1]["content"])
+        self.assertIn("Do not include page numbers", quick_prompt[0]["content"])
+        self.assertIn("mathematical formulas", quick_prompt[0]["content"])
         self.assertIn("Key concept in the source document.", quick_prompt[1]["content"])
         detailed_prompt = gemini.call_args_list[1].args[0]
         self.assertIn("comprehensive, structured", detailed_prompt[0]["content"])
+
+    def test_learning_studio_keeps_math_and_removes_source_page_citations(self) -> None:
+        generated = (
+            "## Quadratic formula [PDF page 3]\n"
+            "Use **x = (-b ± √(b² - 4ac)) / 2a**.\n"
+            "- Page references: [PDF page 3]"
+        )
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main,
+            "_generate_with_gemini",
+            return_value=generated,
+        ), patch.object(
+            main,
+            "_extract_pdf_pages",
+            return_value=[(3, "x = (-b ± √(b² - 4ac)) / 2a")],
+        ):
+            response = self._post_study_notes(self._create_pdf(), mode="detailed")
+
+        self.assertEqual(response.status_code, 200)
+        notes = response.json()["notes"]
+        self.assertIn("x = (-b ± √(b² - 4ac)) / 2a", notes)
+        self.assertNotIn("[PDF page", notes)
+        self.assertNotIn("Page references", notes)
+        self.assertNotIn("source_pages", response.json())
 
     def test_learning_studio_accepts_direct_multipart_pdf_upload(self) -> None:
         pdf = self._create_pdf("Direct upload source content.") + b" " * (
@@ -482,6 +549,7 @@ class PdfChatTests(unittest.TestCase):
         self.assertGreater(len(pdf), 4 * 1024 * 1024)
         self.assertEqual(response.status_code, 200)
         self.assertIn("Direct upload note", response.json()["notes"])
+        self.assertNotIn("[PDF page", response.json()["notes"])
         gemini.assert_called_once()
 
     def test_learning_studio_preserves_quota_error_detail(self) -> None:
@@ -520,9 +588,13 @@ class PdfChatTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(gemini.call_count, 2)
-        self.assertIn("[PDF page 1]", gemini.call_args_list[0].args[0][1]["content"])
-        self.assertIn("[PDF page 13]", gemini.call_args_list[1].args[0][1]["content"])
-        self.assertIn("Source pages", response.json()["notes"])
+        first_prompt = gemini.call_args_list[0].args[0][1]["content"]
+        final_prompt = gemini.call_args_list[1].args[0][1]["content"]
+        self.assertIn("Chapter 1 concept.", first_prompt)
+        self.assertIn("Chapter 13 concept.", final_prompt)
+        self.assertNotIn("[PDF page", first_prompt)
+        self.assertNotIn("[PDF page", final_prompt)
+        self.assertNotIn("Source pages", response.json()["notes"])
 
     def test_learning_studio_rejects_unsupported_mode_and_language(self) -> None:
         with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
@@ -543,6 +615,197 @@ class PdfChatTests(unittest.TestCase):
         self.assertEqual(language_response.status_code, 422)
         self.assertIn("English only", language_response.json()["detail"])
         gemini.assert_not_called()
+
+    def test_exam_preparation_returns_grounded_question_groups(self) -> None:
+        exam_data = {
+            "two_mark": [
+                {
+                    "question": "Define a variable [PDF page 2].",
+                    "answer": "A named value (p. 2).",
+                }
+            ],
+            "five_mark": [
+                {
+                    "question": "Explain variable scope.",
+                    "answer": "Scope defines where a variable is available.",
+                }
+            ],
+            "ten_thirteen_mark": [
+                {
+                    "marks": 13,
+                    "question": "Discuss the type system.",
+                    "answer": "The source describes its type rules.",
+                }
+            ],
+            "mcqs": [
+                {
+                    "question": "Which describes a variable?",
+                    "options": ["Named value", "Loop", "Function", "Comment"],
+                    "correct_answer": "Named value",
+                    "explanation": "The document defines a variable as a named value.",
+                }
+            ],
+        }
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main,
+            "_generate_with_gemini",
+            return_value=json.dumps(exam_data),
+        ) as gemini:
+            response = self._post_learning_tool(
+                "/learning/exam-preparation",
+                self._create_pdf("A variable is a named value. Variables have scope."),
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["two_mark"][0]["answer"], "A named value.")
+        self.assertNotIn("[PDF page", response.text)
+        self.assertNotIn("(p. 2)", response.text)
+        self.assertEqual(response.json()["ten_thirteen_mark"][0]["marks"], 13)
+        self.assertEqual(len(response.json()["mcqs"][0]["options"]), 4)
+        gemini.assert_called_once()
+        prompt = gemini.call_args.args[0]
+        self.assertIn("strictly from the supplied PDF text", prompt[0]["content"])
+        self.assertIn("Do not include page numbers", prompt[0]["content"])
+        self.assertIn("A variable is a named value", prompt[1]["content"])
+        self.assertNotIn("[PDF page", prompt[1]["content"])
+
+    def test_exam_preparation_rejects_invalid_mcq_structure(self) -> None:
+        exam_data = {
+            "two_mark": [],
+            "five_mark": [],
+            "ten_thirteen_mark": [],
+            "mcqs": [
+                {
+                    "question": "Question?",
+                    "options": ["A", "B", "C"],
+                    "correct_answer": "A",
+                    "explanation": "Source-supported explanation.",
+                }
+            ],
+        }
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main,
+            "_generate_with_gemini",
+            return_value=json.dumps(exam_data),
+        ):
+            response = self._post_learning_tool(
+                "/learning/exam-preparation",
+                self._create_pdf(),
+            )
+
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("four distinct options", response.json()["detail"])
+
+    def test_mind_map_returns_hierarchical_source_grounded_branches(self) -> None:
+        mind_map_data = {
+            "central_topic": "Cell structure [PDF page 1]",
+            "branches": [
+                {
+                    "title": "Cell membrane",
+                    "details": "Controls movement of substances [PDF page 1]",
+                    "children": [
+                        {
+                            "title": "Transport",
+                            "details": "The source describes transport.",
+                            "children": [],
+                        }
+                    ],
+                }
+            ],
+        }
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main,
+            "_generate_with_gemini",
+            return_value=(
+                "Here is the requested mind map:\n"
+                f"```json\n{json.dumps(mind_map_data)}\n```\n"
+                "It follows the supplied PDF."
+            ),
+        ) as gemini:
+            response = self._post_learning_tool(
+                "/learning/mind-map",
+                self._create_pdf("Cell structure includes a membrane."),
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["central_topic"], "Cell structure")
+        branch = response.json()["branches"][0]
+        self.assertEqual(branch["title"], "Cell membrane")
+        self.assertEqual(branch["children"][0]["title"], "Transport")
+        serialized = response.text
+        self.assertNotIn("[PDF page", serialized)
+        self.assertNotIn("Source pages", serialized)
+        self.assertIn("Do not include page numbers", gemini.call_args.args[0][0]["content"])
+        self.assertEqual(
+            gemini.call_args.kwargs["response_schema"].required,
+            ["central_topic", "branches"],
+        )
+
+    def test_mind_map_rejects_invalid_structured_output(self) -> None:
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main,
+            "_generate_with_gemini",
+            return_value='{"central_topic": "Topic", "branches": [',
+        ):
+            response = self._post_learning_tool(
+                "/learning/mind-map",
+                self._create_pdf(),
+            )
+
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("malformed JSON", response.json()["detail"])
+
+    def test_mind_map_rejects_missing_required_fields(self) -> None:
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main,
+            "_generate_with_gemini",
+            return_value=json.dumps({"central_topic": "Cell structure"}),
+        ):
+            response = self._post_learning_tool(
+                "/learning/mind-map",
+                self._create_pdf("Cell structure includes a membrane."),
+            )
+
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("missing required field(s): branches", response.json()["detail"])
+
+    def test_mind_map_rejects_missing_topic_fields(self) -> None:
+        mind_map_data = {
+            "central_topic": "Cell structure",
+            "branches": [{"title": "Cell membrane", "children": []}],
+        }
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main,
+            "_generate_with_gemini",
+            return_value=json.dumps(mind_map_data),
+        ):
+            response = self._post_learning_tool(
+                "/learning/mind-map",
+                self._create_pdf("Cell structure includes a membrane."),
+            )
+
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("missing required field(s): details", response.json()["detail"])
+
+    def test_mind_map_does_not_unwrap_an_unrelated_json_object(self) -> None:
+        mind_map_data = {
+            "central_topic": "Cell structure",
+            "branches": [
+                {"title": "Cell membrane", "details": "", "children": []}
+            ],
+        }
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main,
+            "_generate_with_gemini",
+            return_value=json.dumps({"result": mind_map_data}),
+        ):
+            response = self._post_learning_tool(
+                "/learning/mind-map",
+                self._create_pdf("Cell structure includes a membrane."),
+            )
+
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("missing required field(s)", response.json()["detail"])
 
     def test_gemini_failure_returns_an_error_without_fallback(self) -> None:
         with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(

@@ -4,8 +4,8 @@
 import {
   createContext,
   useContext,
-  
   useEffect,
+  useRef,
   useState,
 } from "react";
 
@@ -20,6 +20,7 @@ import {
 } from "@/lib/document-store";
 
 import type { StoredDocument } from "@/lib/document-store";
+import { resolveDocumentFile } from "./document-file";
 
 export type DocumentFile = StoredDocument & {
   file: File | null;
@@ -29,6 +30,7 @@ export type DocumentFile = StoredDocument & {
 type DocumentContextType = {
   documents: DocumentFile[];
   addDocuments: (files: File[]) => Promise<void>;
+  getDocumentFile: (id: string | null) => File | null;
   removeDocument: (id: string) => Promise<void>;
   clearDocuments: () => Promise<void>;
 };
@@ -44,45 +46,37 @@ export function DocumentProvider({
 }) {
   const [documents, setDocuments] = useState<DocumentFile[]>([]);
   const [userId, setUserId] = useState<string | null>(null);
+  const localFilesById = useRef(new Map<string, File>());
 
   useEffect(() => {
     let unsubscribeDocuments: (() => void) | undefined;
 
-   const unsubscribeAuth = onAuthStateChanged(auth, (user) => {
-  unsubscribeDocuments?.();
-  //console.log("KnowFlow Auth UID:", user?.uid);
-  setUserId(user?.uid ?? null);
+    const unsubscribeAuth = onAuthStateChanged(auth, (user) => {
+      unsubscribeDocuments?.();
+      localFilesById.current.clear();
+      setDocuments([]);
+      setUserId(user?.uid ?? null);
 
       if (!user) {
-        setDocuments([]);
         return;
       }
 
       unsubscribeDocuments = subscribeToDocuments(
         user.uid,
-       (savedDocuments) => {
- console.log(
-  "KnowFlow Firestore document details:",
-  JSON.stringify(savedDocuments, null, 2)
-);
-
-  setDocuments((current) =>
+        (savedDocuments) => {
+          setDocuments(
             savedDocuments.map((saved) => {
-              const existing = current.find(
-                (item) => item.id === saved.id
-              );
-
               return {
                 ...saved,
-                file: existing?.file ?? null,
+                file: resolveDocumentFile(localFilesById.current, saved.id),
                 addedAt: saved.createdAt ?? new Date(),
               };
-            })
+            }),
           );
         },
         (error) => {
           console.error("Could not load documents:", error);
-        }
+        },
       );
     });
 
@@ -111,8 +105,11 @@ export function DocumentProvider({
           file,
           storageStatus: "local_only" as const,
         };
-      })
+      }),
     );
+    for (const document of savedDocuments) {
+      localFilesById.current.set(document.id, document.file);
+    }
 
     setDocuments((current) => {
       const existingIds = new Set(current.map((item) => item.id));
@@ -131,8 +128,9 @@ export function DocumentProvider({
 
     await deleteDocumentMetadata(userId, id);
 
+    localFilesById.current.delete(id);
     setDocuments((current) =>
-      current.filter((item) => item.id !== id)
+      current.filter((item) => item.id !== id),
     );
   }
 
@@ -147,6 +145,7 @@ export function DocumentProvider({
       value={{
         documents,
         addDocuments,
+        getDocumentFile: (id) => resolveDocumentFile(localFilesById.current, id),
         removeDocument,
         clearDocuments,
       }}

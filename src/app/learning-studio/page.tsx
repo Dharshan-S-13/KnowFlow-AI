@@ -1,7 +1,11 @@
 "use client";
 
-import { useMemo, useState } from "react";
-import type { ReactNode } from "react";
+import { useMemo, useRef, useState } from "react";
+import type {
+  PointerEvent as ReactPointerEvent,
+  ReactNode,
+  WheelEvent as ReactWheelEvent,
+} from "react";
 import Link from "next/link";
 import {
   AlertCircle,
@@ -12,6 +16,9 @@ import {
   FileText,
   GraduationCap,
   LoaderCircle,
+  Minus,
+  Network,
+  Plus,
   RefreshCw,
   Sparkles,
   Upload,
@@ -19,16 +26,104 @@ import {
 } from "lucide-react";
 import AuthGuard from "@/components/auth-guard";
 import { useDocuments } from "../context/DocumentContext";
-import { useRef } from "react";
 
 type NotesMode = "quick" | "detailed";
 type SourceMode = "library" | "upload";
+type StudioTool = "notes" | "exam" | "mind-map";
+type ExamQuestion = {
+  question: string;
+  answer: string;
+  marks?: 2 | 5 | 10 | 13;
+};
+type ExamMcq = {
+  question: string;
+  options: string[];
+  correct_answer: string;
+  explanation: string;
+};
+type ExamPreparation = {
+  two_mark: ExamQuestion[];
+  five_mark: ExamQuestion[];
+  ten_thirteen_mark: ExamQuestion[];
+  mcqs: ExamMcq[];
+};
+type MindMapNode = {
+  title: string;
+  details: string;
+  children: MindMapNode[];
+};
+type MindMapData = { central_topic: string; branches: MindMapNode[] };
+type PositionedMindMapNode = {
+  id: string;
+  node: MindMapNode;
+  depth: number;
+  x: number;
+  y: number;
+  parentId: string | null;
+};
 
 const NOTES_LANGUAGE = "en";
 const MAX_PDF_SIZE_BYTES = 100 * 1024 * 1024;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
+}
+
+function isExamPreparation(value: unknown): value is ExamPreparation {
+  if (!isRecord(value)) {
+    return false;
+  }
+  const isQuestionGroup = (group: unknown) =>
+    Array.isArray(group) &&
+    group.every(
+      (item) =>
+        isRecord(item) &&
+        typeof item.question === "string" &&
+        typeof item.answer === "string",
+    );
+  const mcqsAreValid =
+    Array.isArray(value.mcqs) &&
+    value.mcqs.every(
+      (item) =>
+        isRecord(item) &&
+        typeof item.question === "string" &&
+        Array.isArray(item.options) &&
+        item.options.length === 4 &&
+        item.options.every((option) => typeof option === "string") &&
+        typeof item.correct_answer === "string" &&
+        typeof item.explanation === "string",
+    );
+  return (
+    isQuestionGroup(value.two_mark) &&
+    isQuestionGroup(value.five_mark) &&
+    isQuestionGroup(value.ten_thirteen_mark) &&
+    mcqsAreValid
+  );
+}
+
+function isMindMapNode(value: unknown, depth = 1): value is MindMapNode {
+  return (
+    depth <= 4 &&
+    isRecord(value) &&
+    typeof value.title === "string" &&
+    value.title.trim().length > 0 &&
+    typeof value.details === "string" &&
+    Array.isArray(value.children) &&
+    value.children.length <= 10 &&
+    value.children.every((child) => isMindMapNode(child, depth + 1))
+  );
+}
+
+function isMindMapData(value: unknown): value is MindMapData {
+  return (
+    isRecord(value) &&
+    typeof value.central_topic === "string" &&
+    value.central_topic.trim().length > 0 &&
+    Array.isArray(value.branches) &&
+    value.branches.length > 0 &&
+    value.branches.length <= 12 &&
+    value.branches.every((branch) => isMindMapNode(branch))
+  );
 }
 
 function renderInline(text: string): ReactNode[] {
@@ -114,8 +209,453 @@ function renderNotes(markdown: string): ReactNode[] {
   return content;
 }
 
+function getMindMapLayout(
+  mindMap: MindMapData,
+  collapsed: Set<string>,
+): { nodes: PositionedMindMapNode[]; width: number; height: number } {
+  const nodeWidth = 242;
+  const nodeHeight = 88;
+  const horizontalSpacing = 320;
+  const margin = 48;
+  const rowSpacing = 172;
+  const nodes: PositionedMindMapNode[] = [];
+  let nextLeaf = 0;
+  let maxDepth = 0;
+
+  const visit = (
+    node: MindMapNode,
+    id: string,
+    depth: number,
+    parentId: string | null,
+  ): number => {
+    maxDepth = Math.max(maxDepth, depth);
+    const children = collapsed.has(id) ? [] : node.children;
+    const childCenters = children.map((child, index) =>
+      visit(child, `${id}.${index}`, depth + 1, id),
+    );
+    const centerX = childCenters.length
+      ? (childCenters[0] + childCenters[childCenters.length - 1]) / 2
+      : margin + nodeWidth / 2 + nextLeaf++ * horizontalSpacing;
+    const x = centerX - nodeWidth / 2;
+    const y = margin + depth * rowSpacing;
+    nodes.push({
+      id,
+      node,
+      depth,
+      x,
+      y,
+      parentId,
+    });
+    return centerX;
+  };
+
+  visit(
+    {
+      title: mindMap.central_topic,
+      details: "",
+      children: mindMap.branches,
+    },
+    "root",
+    0,
+    null,
+  );
+  const leafCount = Math.max(1, nextLeaf);
+  const naturalWidth =
+    margin * 2 + nodeWidth + (leafCount - 1) * horizontalSpacing;
+  const width = Math.max(600, naturalWidth);
+  const horizontalOffset = (width - naturalWidth) / 2;
+  for (const node of nodes) {
+    node.x += horizontalOffset;
+  }
+  return {
+    nodes,
+    width,
+    height: Math.max(
+      520,
+      margin * 2 + nodeHeight + maxDepth * rowSpacing,
+    ),
+  };
+}
+
+function wrappedSvgLines(text: string, limit: number, maxLines = 2): string[] {
+  const words = text.split(/\s+/).filter(Boolean);
+  const lines: string[] = [];
+  let line = "";
+  for (const word of words) {
+    const candidate = line ? `${line} ${word}` : word;
+    if (candidate.length > limit && line) {
+      lines.push(line);
+      line = word;
+      if (lines.length === maxLines) {
+        break;
+      }
+    } else {
+      line = candidate;
+    }
+  }
+  if (line && lines.length < maxLines) {
+    lines.push(line);
+  }
+  if (words.join(" ").length > lines.join(" ").length && lines.length) {
+    const last = lines.length - 1;
+    lines[last] = `${lines[last].replace(/[.…]+$/, "")}...`;
+  }
+  return lines;
+}
+
+function MindMapDiagram({ mindMap }: { mindMap: MindMapData }) {
+  const svgRef = useRef<SVGSVGElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const dragRef = useRef<{
+    x: number;
+    y: number;
+    panX: number;
+    panY: number;
+  } | null>(null);
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState({ x: 24, y: 20 });
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const layout = useMemo(
+    () => getMindMapLayout(mindMap, collapsed),
+    [mindMap, collapsed],
+  );
+
+  function toggleNode(id: string) {
+    setCollapsed((current) => {
+      const next = new Set(current);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  }
+
+  function handleWheel(event: ReactWheelEvent<SVGSVGElement>) {
+    if (!event.ctrlKey && !event.metaKey) {
+      return;
+    }
+    event.preventDefault();
+    setZoom((current) =>
+      Math.min(2.2, Math.max(0.55, current * (event.deltaY < 0 ? 1.1 : 0.9))),
+    );
+  }
+
+  function startPan(event: ReactPointerEvent<SVGSVGElement>) {
+    if ((event.target as Element).closest("[data-map-node]")) {
+      return;
+    }
+    dragRef.current = {
+      x: event.clientX,
+      y: event.clientY,
+      panX: pan.x,
+      panY: pan.y,
+    };
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  function movePan(event: ReactPointerEvent<SVGSVGElement>) {
+    if (!dragRef.current) {
+      return;
+    }
+    setPan({
+      x: dragRef.current.panX + event.clientX - dragRef.current.x,
+      y: dragRef.current.panY + event.clientY - dragRef.current.y,
+    });
+  }
+
+  async function exportPng() {
+    const svg = svgRef.current;
+    if (!svg) {
+      return;
+    }
+    setExporting(true);
+    setExportError(null);
+    const clone = svg.cloneNode(true) as SVGSVGElement;
+    clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+    clone.setAttribute("width", String(layout.width));
+    clone.setAttribute("height", String(layout.height));
+    clone.setAttribute("viewBox", `0 0 ${layout.width} ${layout.height}`);
+    clone.style.background = "#f8fafc";
+    clone.querySelector("#mind-map-content")?.setAttribute(
+      "transform",
+      "translate(24 20) scale(1)",
+    );
+
+    const imageUrl = URL.createObjectURL(
+      new Blob([new XMLSerializer().serializeToString(clone)], {
+        type: "image/svg+xml;charset=utf-8",
+      }),
+    );
+    try {
+      const image = new Image();
+      await new Promise<void>((resolve, reject) => {
+        image.onload = () => resolve();
+        image.onerror = () => reject(new Error("Could not render the mind map."));
+        image.src = imageUrl;
+      });
+      const canvas = document.createElement("canvas");
+      canvas.width = layout.width * 2;
+      canvas.height = layout.height * 2;
+      const context = canvas.getContext("2d");
+      if (!context) {
+        throw new Error("Image export isn't available in this browser.");
+      }
+      context.scale(2, 2);
+      context.fillStyle = "#f8fafc";
+      context.fillRect(0, 0, layout.width, layout.height);
+      context.drawImage(image, 0, 0, layout.width, layout.height);
+      const png = await new Promise<Blob>((resolve, reject) => {
+        canvas.toBlob((blob) => {
+          if (blob) {
+            resolve(blob);
+          } else {
+            reject(new Error("Could not export the mind map image."));
+          }
+        }, "image/png");
+      });
+      const downloadUrl = URL.createObjectURL(png);
+      const link = document.createElement("a");
+      link.href = downloadUrl;
+      link.download = "knowflow-mind-map.png";
+      link.click();
+      URL.revokeObjectURL(downloadUrl);
+    } catch (error) {
+      setExportError(
+        error instanceof Error ? error.message : "Could not export the image.",
+      );
+    } finally {
+      URL.revokeObjectURL(imageUrl);
+      setExporting(false);
+    }
+  }
+
+  return (
+    <div>
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+        <p className="text-xs text-slate-500">
+          Scroll to browse · Ctrl+scroll to zoom · Drag to pan · Select a branch to expand or collapse
+        </p>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setZoom((current) => Math.max(0.55, current - 0.15))}
+            className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50"
+            aria-label="Zoom out"
+          >
+            <Minus size={16} />
+          </button>
+          <button
+            type="button"
+            onClick={() => setZoom((current) => Math.min(2.2, current + 0.15))}
+            className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50"
+            aria-label="Zoom in"
+          >
+            <Plus size={16} />
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setZoom(1);
+              setPan({ x: 24, y: 20 });
+              if (viewportRef.current) {
+                viewportRef.current.scrollTo({ top: 0, left: 0 });
+              }
+            }}
+            className="min-h-9 rounded-lg border border-slate-200 px-3 text-xs font-semibold text-slate-600 hover:bg-slate-50"
+          >
+            Reset view
+          </button>
+          <button
+            type="button"
+            disabled={exporting}
+            onClick={() => void exportPng()}
+            className="inline-flex min-h-9 items-center gap-2 rounded-lg bg-indigo-600 px-3 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-60"
+          >
+            {exporting ? (
+              <LoaderCircle size={14} className="animate-spin" />
+            ) : (
+              <FileText size={14} />
+            )}
+            {exporting ? "Exporting..." : "Export PNG"}
+          </button>
+        </div>
+      </div>
+      {exportError && (
+        <p role="alert" className="mb-3 text-sm text-red-700">
+          {exportError}
+        </p>
+      )}
+      <div
+        ref={viewportRef}
+        className="h-[540px] overflow-auto rounded-xl border border-slate-200 bg-slate-50"
+      >
+        <svg
+          ref={svgRef}
+          viewBox={`0 0 ${layout.width} ${layout.height}`}
+          width={layout.width}
+          height={layout.height}
+          role="img"
+          aria-label={`Mind map: ${mindMap.central_topic}`}
+          className="max-w-none cursor-grab touch-none active:cursor-grabbing"
+          onWheel={handleWheel}
+          onPointerDown={startPan}
+          onPointerMove={movePan}
+          onPointerUp={() => {
+            dragRef.current = null;
+          }}
+          onPointerCancel={() => {
+            dragRef.current = null;
+          }}
+        >
+          <rect width={layout.width} height={layout.height} fill="#f8fafc" />
+          <g
+            id="mind-map-content"
+            transform={`translate(${pan.x} ${pan.y}) scale(${zoom})`}
+          >
+            {layout.nodes
+              .filter((parent) =>
+                layout.nodes.some((candidate) => candidate.parentId === parent.id),
+              )
+              .map((parent) => {
+                const children = layout.nodes.filter(
+                  (candidate) => candidate.parentId === parent.id,
+                );
+                const parentCenterX = parent.x + 121;
+                const parentBottomY = parent.y + 88;
+                const childTopY = children[0].y;
+                const branchY = parentBottomY + (childTopY - parentBottomY) / 2;
+                const childCenters = children.map((child) => child.x + 121);
+                const minChildX = Math.min(...childCenters);
+                const maxChildX = Math.max(...childCenters);
+                const path =
+                  children.length === 1
+                    ? `M ${parentCenterX} ${parentBottomY} V ${childTopY}`
+                    : [
+                        `M ${parentCenterX} ${parentBottomY} V ${branchY}`,
+                        `M ${minChildX} ${branchY} H ${maxChildX}`,
+                        ...children.map(
+                          (child) =>
+                            `M ${child.x + 121} ${branchY} V ${child.y}`,
+                        ),
+                      ].join(" ");
+                return (
+                  <path
+                    key={`edges-${parent.id}`}
+                    d={path}
+                    fill="none"
+                    stroke={parent.depth === 0 ? "#a5b4fc" : "#cbd5e1"}
+                    strokeWidth="2"
+                  />
+                );
+              })}
+            {layout.nodes.map((positioned) => {
+              const isRoot = positioned.id === "root";
+              const hasChildren = positioned.node.children.length > 0;
+              const titleLines = wrappedSvgLines(positioned.node.title, 27, 2);
+              const detailLines = wrappedSvgLines(positioned.node.details, 34, 2);
+              const levelStyle = isRoot
+                ? { fill: "#4338ca", stroke: "#4338ca", text: "#ffffff", detail: "#e0e7ff" }
+                : positioned.depth === 1
+                  ? { fill: "#eef2ff", stroke: "#a5b4fc", text: "#312e81", detail: "#6366a1" }
+                  : positioned.depth === 2
+                    ? { fill: "#ecfeff", stroke: "#67e8f9", text: "#164e63", detail: "#0e7490" }
+                    : positioned.depth === 3
+                      ? { fill: "#f0fdf4", stroke: "#86efac", text: "#14532d", detail: "#4d7c0f" }
+                      : { fill: "#fff7ed", stroke: "#fdba74", text: "#7c2d12", detail: "#9a3412" };
+              return (
+                <g
+                  key={positioned.id}
+                  data-map-node
+                  transform={`translate(${positioned.x} ${positioned.y})`}
+                  role={hasChildren ? "button" : undefined}
+                  tabIndex={hasChildren ? 0 : undefined}
+                  aria-label={
+                    hasChildren
+                      ? `${collapsed.has(positioned.id) ? "Expand" : "Collapse"} ${positioned.node.title}`
+                      : positioned.node.title
+                  }
+                  onPointerDown={(event) => event.stopPropagation()}
+                  onClick={() => hasChildren && toggleNode(positioned.id)}
+                  onKeyDown={(event) => {
+                    if (hasChildren && (event.key === "Enter" || event.key === " ")) {
+                      event.preventDefault();
+                      toggleNode(positioned.id);
+                    }
+                  }}
+                  style={{ cursor: hasChildren ? "pointer" : "default" }}
+                >
+                  <title>{positioned.node.title}</title>
+                  <rect
+                    width="242"
+                    height="88"
+                    rx="15"
+                    fill={levelStyle.fill}
+                    stroke={levelStyle.stroke}
+                    strokeWidth="1.5"
+                  />
+                  <text
+                    x="16"
+                    y={titleLines.length > 1 ? 24 : 30}
+                    fill={levelStyle.text}
+                    fontSize={isRoot ? "15" : "13"}
+                    fontWeight="700"
+                    fontFamily="Arial, sans-serif"
+                  >
+                    {titleLines.map((line, index) => (
+                      <tspan key={index} x="16" dy={index === 0 ? 0 : 17}>
+                        {line}
+                      </tspan>
+                    ))}
+                  </text>
+                  {detailLines.map((line, index) => (
+                    <text
+                      key={index}
+                      x="16"
+                      y={titleLines.length > 1 ? 61 + index * 14 : 54 + index * 14}
+                      fill={levelStyle.detail}
+                      fontSize="10"
+                      fontFamily="Arial, sans-serif"
+                    >
+                      {line}
+                    </text>
+                  ))}
+                  {hasChildren && (
+                    <>
+                      <circle
+                        cx="222"
+                        cy="18"
+                        r="11"
+                        fill={isRoot ? "#ffffff" : "#ffffff"}
+                      />
+                      <text
+                        x="222"
+                        y="22"
+                        textAnchor="middle"
+                        fill="#4338ca"
+                        fontSize="13"
+                        fontWeight="700"
+                        fontFamily="Arial, sans-serif"
+                      >
+                        {collapsed.has(positioned.id) ? "+" : "−"}
+                      </text>
+                    </>
+                  )}
+                </g>
+              );
+            })}
+          </g>
+        </svg>
+      </div>
+    </div>
+  );
+}
+
 export default function LearningStudioPage() {
-  const { documents } = useDocuments();
+  const { documents, getDocumentFile } = useDocuments();
   const pdfDocuments = useMemo(
     () =>
       documents.filter(
@@ -129,10 +669,14 @@ export default function LearningStudioPage() {
   const [selectedDocumentId, setSelectedDocumentId] = useState("");
   const [sourceMode, setSourceMode] = useState<SourceMode>("library");
   const [uploadedPdf, setUploadedPdf] = useState<File | null>(null);
+  const [tool, setTool] = useState<StudioTool>("notes");
   const [mode, setMode] = useState<NotesMode>("quick");
   const [notes, setNotes] = useState<string | null>(null);
   const [generatedMode, setGeneratedMode] = useState<NotesMode | null>(null);
-  const [sourcePages, setSourcePages] = useState<number | null>(null);
+  const [examPreparation, setExamPreparation] =
+    useState<ExamPreparation | null>(null);
+  const [mindMap, setMindMap] = useState<MindMapData | null>(null);
+  const [expandedAnswers, setExpandedAnswers] = useState<Set<string>>(new Set());
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copyLabel, setCopyLabel] = useState("Copy notes");
@@ -143,7 +687,41 @@ export default function LearningStudioPage() {
     pdfDocuments[0] ??
     null;
   const selectedFile =
-    sourceMode === "upload" ? uploadedPdf : selectedDocument?.file ?? null;
+    sourceMode === "upload"
+      ? uploadedPdf
+      : getDocumentFile(selectedDocument?.id ?? null);
+  const toolTitle =
+    tool === "notes"
+      ? "Your study notes"
+      : tool === "exam"
+        ? "Exam preparation"
+        : "Your mind map";
+  const generatedOutputExists =
+    (tool === "notes" && notes !== null) ||
+    (tool === "exam" && examPreparation !== null) ||
+    (tool === "mind-map" && mindMap !== null);
+  const questionGroups = examPreparation
+    ? [
+        {
+          key: "two_mark",
+          title: "2-mark questions",
+          description: "Short answers focused on key terms and facts",
+          items: examPreparation.two_mark,
+        },
+        {
+          key: "five_mark",
+          title: "5-mark questions",
+          description: "Structured answers covering the main points",
+          items: examPreparation.five_mark,
+        },
+        {
+          key: "ten_thirteen_mark",
+          title: "10/13-mark questions",
+          description: "Detailed answers organized around the source",
+          items: examPreparation.ten_thirteen_mark,
+        },
+      ]
+    : [];
 
   const formatFileSize = (size: number) =>
     size >= 1024 * 1024
@@ -153,55 +731,57 @@ export default function LearningStudioPage() {
   function clearGeneratedNotes() {
     setNotes(null);
     setGeneratedMode(null);
-    setSourcePages(null);
+    setExamPreparation(null);
+    setMindMap(null);
+    setExpandedAnswers(new Set());
     setError(null);
     setCopyLabel("Copy notes");
   }
 
-  async function generateNotes() {
+  async function submitPdfRequest(
+    endpoint: string,
+    fields: Record<string, string> = {},
+  ): Promise<Record<string, unknown> | null> {
     if (isLoading) {
-      return;
+      return null;
     }
 
     const file = selectedFile;
     if (sourceMode === "library" && !selectedDocument) {
       setError("Choose a PDF from your document library first.");
-      return;
+      return null;
     }
     if (!file) {
       setError(sourceMode === "upload"
         ? "Choose a PDF to upload before generating notes."
         : "This PDF's original file is not available in this browser session. Re-upload it from the Documents Library to generate notes.");
-      return;
+      return null;
     }
     if (file.size > MAX_PDF_SIZE_BYTES) {
       setError("PDF files must be 100 MB or smaller.");
-      return;
+      return null;
     }
 
     setError(null);
     setIsLoading(true);
-    setCopyLabel("Copy notes");
 
     try {
       const formData = new FormData();
       formData.append("file", file);
-      formData.append("mode", mode);
-      formData.append("language", NOTES_LANGUAGE);
+      for (const [key, value] of Object.entries(fields)) {
+        formData.append(key, value);
+      }
 
-      const response = await fetch(
-        "http://127.0.0.1:8000/learning/study-notes",
-        {
-          method: "POST",
-          body: formData,
-        },
-      );
+      const response = await fetch(`http://127.0.0.1:8000${endpoint}`, {
+        method: "POST",
+        body: formData,
+      });
 
       let payload: unknown;
       try {
         payload = await response.json();
       } catch {
-        throw new Error("The notes service returned an unreadable response.");
+        throw new Error("The learning service returned an unreadable response.");
       }
 
       if (!response.ok) {
@@ -211,20 +791,15 @@ export default function LearningStudioPage() {
             : undefined;
         throw new Error(
           response.status >= 500
-            ? "Notes could not be generated right now. Check that the backend is running, then try again."
-            : detail ?? "Notes could not be generated. Please try again.",
+            ? "This study tool couldn't respond right now. Check that the backend is running, then try again."
+            : detail ?? "This study tool couldn't complete the request. Please try again.",
         );
       }
 
-      if (!isRecord(payload) || typeof payload.notes !== "string" || !payload.notes.trim()) {
-        throw new Error("The notes service returned an empty response.");
+      if (!isRecord(payload)) {
+        throw new Error("The learning service returned an unexpected response.");
       }
-
-      setNotes(payload.notes.trim());
-      setGeneratedMode(mode);
-      setSourcePages(
-        typeof payload.source_pages === "number" ? payload.source_pages : null,
-      );
+      return payload;
     } catch (requestError) {
       setError(
         requestError instanceof TypeError
@@ -233,8 +808,63 @@ export default function LearningStudioPage() {
             ? requestError.message
             : "Something went wrong. Please try again.",
       );
+      return null;
     } finally {
       setIsLoading(false);
+    }
+  }
+
+  async function generateNotes() {
+    setCopyLabel("Copy notes");
+    const payload = await submitPdfRequest("/learning/study-notes", {
+      mode,
+      language: NOTES_LANGUAGE,
+    });
+    if (!payload) {
+      return;
+    }
+    if (typeof payload.notes !== "string" || !payload.notes.trim()) {
+      setError("The notes service returned an empty response.");
+      return;
+    }
+    setNotes(payload.notes.trim());
+    setGeneratedMode(mode);
+  }
+
+  async function generateExamPreparation() {
+    setExpandedAnswers(new Set());
+    const payload = await submitPdfRequest("/learning/exam-preparation");
+    if (!payload) {
+      return;
+    }
+    if (!isExamPreparation(payload)) {
+      setError("The exam preparation service returned an unexpected response.");
+      return;
+    }
+    setExamPreparation(payload);
+  }
+
+  async function generateMindMap() {
+    const payload = await submitPdfRequest("/learning/mind-map");
+    if (!payload) {
+      return;
+    }
+    if (!isMindMapData(payload)) {
+      setError(
+        "The generated mind map is missing a valid topic or branches. Please regenerate it.",
+      );
+      return;
+    }
+    setMindMap(payload);
+  }
+
+  function generateCurrentTool() {
+    if (tool === "notes") {
+      void generateNotes();
+    } else if (tool === "exam") {
+      void generateExamPreparation();
+    } else {
+      void generateMindMap();
     }
   }
 
@@ -299,27 +929,54 @@ export default function LearningStudioPage() {
                 Learning Studio
               </div>
               <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">
-                Turn a PDF into study notes.
+                Prepare for exams from your PDF.
               </h1>
               <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-500">
-                Choose a library document or upload a PDF, then build
-                source-grounded notes you can revise or copy.
+                Create revision notes, exam questions, and a visual map using
+                only your selected document.
               </p>
             </div>
           </header>
 
           <div className="grid items-start gap-6 xl:grid-cols-[340px_minmax(0,1fr)]">
             <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
-              <div className="mb-6 flex items-center gap-3">
+              <div className="mb-5 flex items-center gap-3">
                 <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600">
                   <BookOpen size={21} />
                 </div>
                 <div>
-                  <h2 className="font-bold">Build your notes</h2>
+                  <h2 className="font-bold">Choose a study tool</h2>
                   <p className="mt-1 text-xs text-slate-500">
-                    Select a source and note style
+                    Start with any PDF in your library
                   </p>
                 </div>
+              </div>
+
+              <div className="mb-6 grid grid-cols-3 gap-2">
+                {[
+                  { id: "notes" as const, label: "Notes", icon: BookOpen },
+                  { id: "exam" as const, label: "Exam prep", icon: Check },
+                  { id: "mind-map" as const, label: "Mind map", icon: Network },
+                ].map(({ id, label, icon: Icon }) => (
+                  <button
+                    key={id}
+                    type="button"
+                    aria-pressed={tool === id}
+                    disabled={isLoading}
+                    onClick={() => {
+                      setTool(id);
+                      setError(null);
+                    }}
+                    className={`flex min-h-[68px] flex-col items-center justify-center gap-1.5 rounded-xl border px-1 text-[11px] font-semibold transition ${
+                      tool === id
+                        ? "border-indigo-300 bg-indigo-50 text-indigo-700 ring-2 ring-indigo-100"
+                        : "border-slate-200 text-slate-600 hover:border-indigo-200 hover:bg-slate-50"
+                    }`}
+                  >
+                    <Icon size={17} />
+                    {label}
+                  </button>
+                ))}
               </div>
 
               <span className="mb-2 block text-sm font-semibold text-slate-700">
@@ -470,7 +1127,7 @@ export default function LearningStudioPage() {
                 </div>
               )}
 
-              <fieldset className="mt-6">
+              {tool === "notes" && <fieldset className="mt-6">
                 <legend className="mb-2 text-sm font-semibold text-slate-700">
                   Note style
                 </legend>
@@ -511,46 +1168,54 @@ export default function LearningStudioPage() {
                     </button>
                   ))}
                 </div>
-              </fieldset>
+              </fieldset>}
 
               <div className="mt-5 rounded-xl bg-slate-50 p-3 text-xs leading-5 text-slate-500">
-                Notes use extracted PDF text only and include page references
-                where available. PDF files are processed for the request and
-                are not stored permanently.
+                Generated content uses the selected PDF only. Page citations
+                are omitted; PDF files are processed for the request and are
+                not stored permanently.
               </div>
 
               <button
                 type="button"
-                onClick={() => void generateNotes()}
+                onClick={generateCurrentTool}
                 disabled={isLoading || !selectedFile}
                 className="mt-5 flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {isLoading ? (
                   <LoaderCircle size={17} className="animate-spin" />
-                ) : notes ? (
+                ) : generatedOutputExists ? (
                   <RefreshCw size={17} />
                 ) : (
                   <Sparkles size={17} />
                 )}
                 {isLoading
-                  ? "Generating notes..."
-                  : notes
-                    ? "Regenerate notes"
-                    : `Generate ${mode === "quick" ? "Quick" : "Detailed"} Notes`}
+                  ? "Generating..."
+                  : `${generatedOutputExists ? "Regenerate" : "Generate"} ${
+                      tool === "notes"
+                        ? `${mode === "quick" ? "Quick" : "Detailed"} Notes`
+                        : tool === "exam"
+                          ? "Exam Preparation"
+                          : "Mind Map"
+                    }`}
               </button>
             </section>
 
             <section className="min-h-[520px] overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
               <div className="flex flex-col justify-between gap-3 border-b border-slate-100 px-5 py-4 sm:flex-row sm:items-center sm:px-7">
                 <div>
-                  <h2 className="font-bold text-slate-900">Your study notes</h2>
+                  <h2 className="font-bold text-slate-900">{toolTitle}</h2>
                   <p className="mt-1 text-xs text-slate-500">
-                    {notes && generatedMode
-                      ? `${generatedMode === "quick" ? "Quick" : "Detailed"} notes${sourcePages ? ` · ${sourcePages} source pages` : ""}`
-                      : "Generated notes will appear here"}
+                    {tool === "notes" && notes && generatedMode
+                      ? `${generatedMode === "quick" ? "Quick" : "Detailed"} notes`
+                      : tool === "exam" && examPreparation
+                        ? "Questions and answers based on your document"
+                        : tool === "mind-map" && mindMap
+                          ? "Select a branch to expand or collapse"
+                          : "Generated content will appear here"}
                   </p>
                 </div>
-                {notes && (
+                {tool === "notes" && notes && (
                   <button
                     type="button"
                     onClick={() => void copyNotes()}
@@ -577,7 +1242,7 @@ export default function LearningStudioPage() {
                   </div>
                 )}
 
-                {isLoading && !notes ? (
+                {isLoading ? (
                   <div
                     className="flex min-h-[360px] flex-col items-center justify-center text-center"
                     role="status"
@@ -587,19 +1252,167 @@ export default function LearningStudioPage() {
                       <LoaderCircle size={27} className="animate-spin" />
                     </div>
                     <h3 className="mt-5 font-semibold text-slate-800">
-                      Reading your document
+                      {tool === "notes"
+                        ? "Preparing your notes"
+                        : tool === "exam"
+                          ? "Building your exam set"
+                          : "Mapping the key ideas"}
                     </h3>
                     <p className="mt-2 max-w-sm text-sm leading-6 text-slate-500">
-                      Extracting page text and organizing it into{" "}
-                      {mode === "quick" ? "revision bullets" : "study topics"}.
+                      Reading the document and organizing its key concepts.
                     </p>
                   </div>
-                ) : notes ? (
+                ) : tool === "notes" && notes ? (
                   <article className="max-w-3xl">{renderNotes(notes)}</article>
+                ) : tool === "exam" && examPreparation ? (
+                  <div className="space-y-8">
+                    {questionGroups.map((group) => (
+                      <section key={group.key}>
+                        <div className="mb-3">
+                          <h3 className="text-lg font-bold text-slate-900">
+                            {group.title}
+                          </h3>
+                          <p className="mt-1 text-xs text-slate-500">
+                            {group.description}
+                          </p>
+                        </div>
+                        {group.items.length ? (
+                          <div className="space-y-3">
+                            {group.items.map((item, index) => {
+                              const answerId = `${group.key}-${index}`;
+                              const isExpanded = expandedAnswers.has(answerId);
+                              return (
+                                <article
+                                  key={answerId}
+                                  className="rounded-xl border border-slate-200 p-4"
+                                >
+                                  <div className="flex items-start gap-3">
+                                    <span className="flex h-7 min-w-7 items-center justify-center rounded-lg bg-indigo-50 px-1 text-xs font-bold text-indigo-700">
+                                      {group.key === "ten_thirteen_mark"
+                                        ? `${item.marks}m`
+                                        : `Q${index + 1}`}
+                                    </span>
+                                    <div className="min-w-0 flex-1">
+                                      <h4 className="text-sm font-semibold leading-6 text-slate-800">
+                                        {item.question}
+                                      </h4>
+                                      <button
+                                        type="button"
+                                        aria-expanded={isExpanded}
+                                        onClick={() =>
+                                          setExpandedAnswers((current) => {
+                                            const next = new Set(current);
+                                            if (next.has(answerId)) {
+                                              next.delete(answerId);
+                                            } else {
+                                              next.add(answerId);
+                                            }
+                                            return next;
+                                          })
+                                        }
+                                        className="mt-2 min-h-9 text-xs font-semibold text-indigo-600 hover:text-indigo-800"
+                                      >
+                                        {isExpanded ? "Hide answer" : "Show answer"}
+                                      </button>
+                                      {isExpanded && (
+                                        <p className="mt-2 whitespace-pre-wrap border-l-2 border-indigo-200 pl-3 text-sm leading-7 text-slate-600">
+                                          {item.answer}
+                                        </p>
+                                      )}
+                                    </div>
+                                  </div>
+                                </article>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <p className="rounded-xl border border-dashed border-slate-200 p-4 text-sm text-slate-500">
+                            No supported questions in this category were found
+                            in the selected document.
+                          </p>
+                        )}
+                      </section>
+                    ))}
+
+                    <section>
+                      <div className="mb-3">
+                        <h3 className="text-lg font-bold text-slate-900">
+                          Multiple-choice questions
+                        </h3>
+                        <p className="mt-1 text-xs text-slate-500">
+                          Four options with the correct answer and explanation
+                        </p>
+                      </div>
+                      {examPreparation.mcqs.length ? (
+                        <div className="space-y-3">
+                          {examPreparation.mcqs.map((item, index) => {
+                            const answerId = `mcq-${index}`;
+                            const isExpanded = expandedAnswers.has(answerId);
+                            return (
+                              <article
+                                key={answerId}
+                                className="rounded-xl border border-slate-200 p-4"
+                              >
+                                <h4 className="text-sm font-semibold leading-6 text-slate-800">
+                                  {index + 1}. {item.question}
+                                </h4>
+                                <ol className="mt-3 space-y-2 text-sm text-slate-600">
+                                  {item.options.map((option, optionIndex) => (
+                                    <li key={`${answerId}-${optionIndex}`}>
+                                      <span className="mr-2 font-semibold text-slate-400">
+                                        {String.fromCharCode(65 + optionIndex)}.
+                                      </span>
+                                      {option}
+                                    </li>
+                                  ))}
+                                </ol>
+                                <button
+                                  type="button"
+                                  aria-expanded={isExpanded}
+                                  onClick={() =>
+                                    setExpandedAnswers((current) => {
+                                      const next = new Set(current);
+                                      if (next.has(answerId)) {
+                                        next.delete(answerId);
+                                      } else {
+                                        next.add(answerId);
+                                      }
+                                      return next;
+                                    })
+                                  }
+                                  className="mt-3 min-h-9 text-xs font-semibold text-indigo-600 hover:text-indigo-800"
+                                >
+                                  {isExpanded ? "Hide answer" : "Show answer"}
+                                </button>
+                                {isExpanded && (
+                                  <div className="mt-2 space-y-1 border-l-2 border-indigo-200 pl-3 text-sm leading-6 text-slate-600">
+                                    <p>
+                                      <strong>Correct answer:</strong>{" "}
+                                      {item.correct_answer}
+                                    </p>
+                                    <p>{item.explanation}</p>
+                                  </div>
+                                )}
+                              </article>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <p className="rounded-xl border border-dashed border-slate-200 p-4 text-sm text-slate-500">
+                          No supported multiple-choice questions were found in
+                          the selected document.
+                        </p>
+                      )}
+                    </section>
+                  </div>
+                ) : tool === "mind-map" && mindMap ? (
+                  <MindMapDiagram mindMap={mindMap} />
                 ) : (
                   <div className="flex min-h-[360px] flex-col items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-6 text-center">
                     <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-white text-indigo-600 shadow-sm">
-                      {pdfDocuments.length ? (
+                      {tool === "mind-map" ? (
+                        <Network size={25} />
+                      ) : selectedFile ? (
                         <FileText size={25} />
                       ) : (
                         <BookOpen size={25} />
@@ -607,12 +1420,16 @@ export default function LearningStudioPage() {
                     </div>
                     <h3 className="mt-5 font-semibold text-slate-800">
                       {selectedFile
-                        ? "Ready when you are"
+                        ? "Ready to generate"
                         : "Start with a PDF"}
                     </h3>
                     <p className="mt-2 max-w-sm text-sm leading-6 text-slate-500">
                       {selectedFile
-                        ? "Choose Quick Notes or Detailed Notes, then generate a source-grounded study guide."
+                        ? tool === "notes"
+                          ? `Choose ${mode === "quick" ? "Quick Notes" : "Detailed Notes"} to generate a study guide.`
+                          : tool === "exam"
+                            ? "Generate important mark-wise questions, answers, and multiple-choice questions."
+                            : "Generate a connected visual map of topics and concepts."
                         : "Choose a PDF from your library or upload one here. Scanned image PDFs are not supported yet."}
                     </p>
                   </div>

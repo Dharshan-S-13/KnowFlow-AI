@@ -6,7 +6,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test:document-files": "node --test src/app/context/document-file.test.cjs"
   },
   "dependencies": {
     "firebase": "^13.4.0",
