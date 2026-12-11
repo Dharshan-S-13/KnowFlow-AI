@@ -351,6 +351,26 @@ class PdfChatTests(unittest.TestCase):
             files={"file": (filename, content, "application/pdf")},
         )
 
+    def _post_documents(
+        self,
+        documents: list[tuple[str | None, str, bytes, str]],
+        *,
+        message: str = "Compare these documents.",
+        history: list[dict[str, str]] | None = None,
+    ):
+        return self.client.post(
+            "/chat/with-documents",
+            data={
+                "message": message,
+                "history": json.dumps(history or []),
+                "document_ids": json.dumps([item[0] for item in documents]),
+            },
+            files=[
+                ("files", (filename, content, content_type))
+                for _document_id, filename, content, content_type in documents
+            ],
+        )
+
     def _post_study_notes(
         self,
         content: bytes,
@@ -392,6 +412,235 @@ class PdfChatTests(unittest.TestCase):
         self.assertIn("Text from attached PDF", messages[1]["content"])
         self.assertIn("What topic should I focus on?", messages[1]["content"])
         self.assertIn("Never invent facts or page numbers", messages[0]["content"])
+
+    def test_multi_pdf_chat_preserves_document_identity_and_page_citations(self) -> None:
+        pdfs = [
+            ("doc-policy", "Policy A.pdf", self._create_pdf(), "application/pdf"),
+            ("doc-handbook", "Handbook B.pdf", self._create_pdf(), "application/pdf"),
+        ]
+        extracted_pages = [
+            [(2, "Policy A allows two remote days per week.")],
+            [(4, "Handbook B allows three remote days per week.")],
+        ]
+        answer = (
+            "Policy A allows two remote days [Policy A.pdf, Page 2], while "
+            "Handbook B allows three [Handbook B.pdf, Page 4]. "
+            "This unsupported statement [Unknown.pdf, Page 99] must be removed."
+        )
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main,
+            "_extract_pdf_pages",
+            side_effect=extracted_pages,
+        ), patch.object(
+            main,
+            "_generate_with_gemini",
+            return_value=answer,
+        ) as gemini:
+            response = self._post_documents(
+                pdfs,
+                history=[{"role": "user", "content": "What policy applies?"}],
+            )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertIn("[Policy A.pdf, Page 2]", payload["reply"])
+        self.assertIn("[Handbook B.pdf, Page 4]", payload["reply"])
+        self.assertNotIn("Unknown.pdf", payload["reply"])
+        self.assertEqual(
+            payload["sources"],
+            [
+                {
+                    "document_id": "doc-policy",
+                    "filename": "Policy A.pdf",
+                    "pages": [2],
+                },
+                {
+                    "document_id": "doc-handbook",
+                    "filename": "Handbook B.pdf",
+                    "pages": [4],
+                },
+            ],
+        )
+        self.assertEqual(payload["provider_used"], "gemini")
+        prompt = gemini.call_args.args[0]
+        self.assertIn("Policy A.pdf, Page 2", prompt[1]["content"])
+        self.assertIn("Handbook B.pdf, Page 4", prompt[1]["content"])
+        self.assertIn("compare them", prompt[0]["content"])
+        self.assertIn("What policy applies?", prompt[1]["content"])
+
+    def test_multi_pdf_chat_extracts_text_from_each_uploaded_file(self) -> None:
+        answer = (
+            "The first document covers cell structure [Cells.pdf, Page 1]. "
+            "The second explains energy transfer [Energy.pdf, Page 1]."
+        )
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main,
+            "_generate_with_gemini",
+            return_value=answer,
+        ) as gemini:
+            response = self._post_documents(
+                [
+                    (
+                        "cells-id",
+                        "Cells.pdf",
+                        self._create_pdf("The cell membrane controls transport."),
+                        "application/pdf",
+                    ),
+                    (
+                        "energy-id",
+                        "Energy.pdf",
+                        self._create_pdf("Energy transfers through food chains."),
+                        "application/pdf",
+                    ),
+                ],
+                message="Summarize these documents.",
+            )
+
+        self.assertEqual(response.status_code, 200)
+        prompt = gemini.call_args.args[0][1]["content"]
+        self.assertIn("The cell membrane controls transport.", prompt)
+        self.assertIn("Energy transfers through food chains.", prompt)
+        self.assertEqual(len(response.json()["sources"]), 2)
+
+    def test_multi_pdf_chat_accepts_direct_pdf_without_library_id(self) -> None:
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main,
+            "_generate_with_gemini",
+            return_value="The PDF covers learning goals [Direct.pdf, Page 1].",
+        ):
+            response = self._post_documents(
+                [
+                    (
+                        None,
+                        "Direct.pdf",
+                        self._create_pdf("The PDF explains learning goals."),
+                        "application/pdf",
+                    )
+                ],
+                message="What does this PDF explain?",
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json()["sources"],
+            [{"document_id": None, "filename": "Direct.pdf", "pages": [1]}],
+        )
+
+    def test_multi_pdf_chat_rejects_non_pdf_files(self) -> None:
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main,
+            "_generate_with_gemini",
+        ) as gemini:
+            response = self._post_documents(
+                [(None, "notes.txt", b"not a PDF", "text/plain")]
+            )
+
+        self.assertEqual(response.status_code, 415)
+        self.assertIn("notes.txt", response.json()["detail"])
+        gemini.assert_not_called()
+
+    def test_multi_pdf_chat_rejects_document_id_count_mismatch(self) -> None:
+        response = self.client.post(
+            "/chat/with-documents",
+            data={
+                "message": "Question",
+                "history": "[]",
+                "document_ids": "[]",
+            },
+            files=[
+                (
+                    "files",
+                    ("notes.pdf", self._create_pdf(), "application/pdf"),
+                )
+            ],
+        )
+
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("one valid document ID", response.json()["detail"])
+
+    def test_multi_pdf_chat_requires_at_least_one_file(self) -> None:
+        response = self.client.post(
+            "/chat/with-documents",
+            data={
+                "message": "Question",
+                "history": "[]",
+                "document_ids": "[]",
+            },
+        )
+
+        self.assertEqual(response.status_code, 422)
+        self.assertTrue(response.json()["detail"])
+
+    def test_multi_pdf_chat_enforces_per_file_size_limit(self) -> None:
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main,
+            "MAX_PDF_SIZE_BYTES",
+            10,
+        ), patch.object(main, "_generate_with_gemini") as gemini:
+            response = self._post_documents(
+                [
+                    (
+                        "large-doc",
+                        "large.pdf",
+                        self._create_pdf() + b"x" * 20,
+                        "application/pdf",
+                    )
+                ]
+            )
+
+        self.assertEqual(response.status_code, 413)
+        self.assertIn("large.pdf", response.json()["detail"])
+        gemini.assert_not_called()
+
+    def test_multi_pdf_chat_reports_empty_or_scanned_pdf_by_filename(self) -> None:
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main,
+            "_generate_with_gemini",
+        ) as gemini:
+            response = self._post_documents(
+                [
+                    (
+                        "scan-doc",
+                        "scanned-notes.pdf",
+                        self._create_pdf(text=None),
+                        "application/pdf",
+                    )
+                ]
+            )
+
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("scanned-notes.pdf", response.json()["detail"])
+        self.assertIn("OCR is not supported yet", response.json()["detail"])
+        gemini.assert_not_called()
+
+    def test_multi_pdf_chat_returns_gemini_quota_error(self) -> None:
+        quota_error = main.ProviderError(
+            "quota exceeded",
+            quota_type="requests_per_day",
+            api_code=429,
+            api_status="RESOURCE_EXHAUSTED",
+            retry_after_seconds=86400,
+        )
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), patch.object(
+            main,
+            "_generate_with_gemini",
+            side_effect=quota_error,
+        ) as gemini:
+            response = self._post_documents(
+                [
+                    (
+                        "quota-doc",
+                        "quota.pdf",
+                        self._create_pdf("Quota relevant information."),
+                        "application/pdf",
+                    )
+                ],
+                message="What is relevant about the quota?",
+            )
+
+        self.assertEqual(response.status_code, 429)
+        self.assertIn("requests-per-day quota is exhausted", response.json()["detail"])
+        gemini.assert_called_once()
 
     def test_pdf_larger_than_4_mib_is_accepted_by_multipart_upload(self) -> None:
         pdf = self._create_pdf() + b" " * (5 * 1024 * 1024)

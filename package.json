@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test:document-files": "node --test src/app/context/document-file.test.cjs"
+    "test:document-files": "node --test src/app/context/document-file.test.cjs src/app/assistant/document-chat.test.cjs"
   },
   "dependencies": {
     "firebase": "^13.4.0",

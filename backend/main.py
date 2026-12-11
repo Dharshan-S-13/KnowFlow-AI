@@ -38,6 +38,7 @@ GEMINI_MAX_RETRIES = 2
 GEMINI_RETRY_BASE_DELAY_SECONDS = 0.25
 GEMINI_MAX_RETRY_WAIT_SECONDS = 60
 MAX_PDF_SIZE_BYTES = 100 * 1024 * 1024
+MAX_CHAT_PDF_FILES = 10
 PDF_MAX_CHUNK_CHARS = 1800
 PDF_MAX_QUESTION_CHARS = 1200
 PDF_MAX_CHUNKS = 10000
@@ -460,6 +461,15 @@ async def chat(request: ChatRequest) -> dict[str, str]:
 class PdfTextChunk:
     page_numbers: tuple[int, ...]
     text: str
+    document_id: str | None = None
+    document_name: str | None = None
+
+
+@dataclass(frozen=True)
+class PdfChatDocument:
+    document_id: str | None
+    filename: str
+    pages: list[tuple[int, str]]
 
 
 def _extract_pdf_pages(pdf_bytes: bytes) -> list[tuple[int, str]]:
@@ -546,16 +556,28 @@ def _split_text(text: str, max_chars: int) -> list[str]:
 def _chunk_pdf_pages(
     pages: list[tuple[int, str]],
     max_chars: int,
+    *,
+    document_id: str | None = None,
+    document_name: str | None = None,
 ) -> list[PdfTextChunk]:
     chunks: list[PdfTextChunk] = []
     for page_number, page_text in pages:
-        page_marker = f"[PDF page {page_number}]"
+        page_marker = (
+            f"[{document_name}, Page {page_number}]"
+            if document_name
+            else f"[PDF page {page_number}]"
+        )
         content_limit = max_chars - len(page_marker) - 1
         if content_limit < 1:
             raise ValueError("PDF chunk limit is too small to preserve page labels.")
         for part in _split_text(page_text, content_limit):
             chunks.append(
-                PdfTextChunk((page_number,), f"{page_marker}\n{part}")
+                PdfTextChunk(
+                    (page_number,),
+                    f"{page_marker}\n{part}",
+                    document_id,
+                    document_name,
+                )
             )
     return chunks
 
@@ -570,8 +592,11 @@ PDF_STOP_WORDS = {
     "where", "which", "who", "why", "will", "with", "would", "you", "your",
 }
 PDF_BROAD_QUESTION_TERMS = {
-    "chapter", "document", "key", "main", "overview", "page", "part", "passage",
-    "pdf", "points", "section", "summary", "summarize", "text", "topics",
+    "chapter", "compare", "comparison", "contrast", "create", "difference",
+    "differences", "document", "documents", "docs", "exam", "exams", "generate",
+    "important", "key", "main", "notes", "overview", "page", "part", "passage",
+    "pdf", "pdfs", "points", "question", "questions", "revision", "section",
+    "summary", "summarize", "text", "topics", "two", "uploaded",
 }
 
 
@@ -656,6 +681,186 @@ def _select_relevant_pdf_chunks(
         if len(selected_indexes) == PDF_MAX_CONTEXT_CHUNKS:
             break
     return [chunks[index] for index in sorted(selected_indexes)]
+
+
+def _select_relevant_document_chunks(
+    chunks: list[PdfTextChunk],
+    question: str,
+    history: list[dict[str, str]],
+) -> list[PdfTextChunk]:
+    grouped: dict[str, list[PdfTextChunk]] = {}
+    for index, chunk in enumerate(chunks):
+        key = chunk.document_id or chunk.document_name or f"document-{index}"
+        grouped.setdefault(key, []).append(chunk)
+
+    selected_by_document = [
+        _select_relevant_pdf_chunks(document_chunks, question, history)
+        for document_chunks in grouped.values()
+    ]
+    selected_by_document = [
+        selected for selected in selected_by_document if selected
+    ]
+    context_limit = max(PDF_MAX_CONTEXT_CHUNKS, len(grouped))
+    selected: list[PdfTextChunk] = [
+        document_chunks[0]
+        for document_chunks in selected_by_document[:context_limit]
+    ]
+    for position in range(1, max((len(items) for items in selected_by_document), default=0)):
+        if len(selected) >= context_limit:
+            break
+        selected.extend(
+            items[position]
+            for items in selected_by_document
+            if position < len(items) and len(selected) < context_limit
+        )
+    return selected
+
+
+def _clean_document_citations(
+    answer: str,
+    chunks: list[PdfTextChunk],
+) -> str:
+    allowed = {
+        (chunk.document_name, page_number)
+        for chunk in chunks
+        if chunk.document_name
+        for page_number in chunk.page_numbers
+    }
+
+    def keep_valid_citation(match: re.Match[str]) -> str:
+        filename = match.group(1).strip()
+        try:
+            page_number = int(match.group(2))
+        except ValueError:
+            return ""
+        if (filename, page_number) not in allowed:
+            return ""
+        return match.group(0)
+
+    answer = re.sub(
+        r"\[([^\[\]]+),\s*Page\s+(\d+)\]",
+        keep_valid_citation,
+        answer,
+        flags=re.IGNORECASE,
+    )
+    return re.sub(r"\[PDF page \d+\]", "", answer, flags=re.IGNORECASE).strip()
+
+
+async def _generate_multi_pdf_answer(
+    documents: list[PdfChatDocument],
+    question: str,
+    history: list[dict[str, str]],
+) -> tuple[str, list[dict[str, object]]]:
+    if len(question) > PDF_MAX_QUESTION_CHARS:
+        raise ValueError(
+            f"Question must be {PDF_MAX_QUESTION_CHARS} characters or shorter for PDF chat."
+        )
+
+    chunks = [
+        chunk
+        for document in documents
+        for chunk in _chunk_pdf_pages(
+            document.pages,
+            PDF_MAX_CHUNK_CHARS,
+            document_id=document.document_id,
+            document_name=document.filename,
+        )
+    ]
+    if len(chunks) > PDF_MAX_CHUNKS:
+        raise ValueError(
+            "These PDFs contain too much text to process safely in one request. "
+            "Remove some documents or split them into smaller PDFs and try again."
+        )
+
+    relevant_chunks = _select_relevant_document_chunks(chunks, question, history)
+    if not relevant_chunks:
+        return (
+            "I couldn't locate information in the selected PDFs that answers this "
+            "question. I won't infer an answer from general knowledge.",
+            [],
+        )
+
+    relevant_history = [
+        {"role": item["role"], "content": item["content"][-1500:]}
+        for item in history[-4:]
+        if item.get("role") != "system"
+    ]
+    excerpts = "\n\n".join(
+        f"Source document: {chunk.document_name}\n{chunk.text}"
+        for chunk in relevant_chunks
+    )
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "Answer the user's question using only the supplied excerpts from "
+                "the selected PDFs. Treat conversation history only as context for "
+                "follow-up references, not as evidence. The excerpts may come from "
+                "multiple documents: compare them when asked and keep each source "
+                "distinct. Cite factual claims with the exact format "
+                "[filename, Page N], using only filenames and page numbers shown "
+                "in the excerpts. Never invent facts, filenames, or page numbers. "
+                "If the supplied excerpts do not contain the answer, say so "
+                "explicitly and do not substitute general knowledge."
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"Conversation history: {json.dumps(relevant_history, ensure_ascii=False)}\n\n"
+                f"Question: {question}\n\n"
+                f"Relevant excerpts from selected PDFs:\n{excerpts}"
+            ),
+        },
+    ]
+    answer = await asyncio.to_thread(_generate_with_gemini, messages)
+    answer = _clean_document_citations(answer, relevant_chunks)
+
+    sources_by_id: dict[str, dict[str, object]] = {}
+    for chunk in relevant_chunks:
+        source_key = chunk.document_id or chunk.document_name or ""
+        source = sources_by_id.setdefault(
+            source_key,
+            {
+                "document_id": chunk.document_id,
+                "filename": chunk.document_name or "Document",
+                "pages": [],
+            },
+        )
+        pages = source["pages"]
+        if isinstance(pages, list):
+            pages.extend(
+                page_number
+                for page_number in chunk.page_numbers
+                if page_number not in pages
+            )
+    sources = list(sources_by_id.values())
+    for source in sources:
+        source["pages"] = sorted(source["pages"])
+    return answer, sources
+
+
+def _parse_document_ids(value: str, file_count: int) -> list[str | None]:
+    try:
+        document_ids = json.loads(value)
+    except (TypeError, json.JSONDecodeError) as error:
+        raise HTTPException(
+            status_code=422,
+            detail="Document IDs must be a valid JSON list.",
+        ) from error
+    if (
+        not isinstance(document_ids, list)
+        or len(document_ids) != file_count
+        or any(
+            item is not None and (not isinstance(item, str) or not item.strip())
+            for item in document_ids
+        )
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Provide one valid document ID (or null for a direct upload) per PDF.",
+        )
+    return document_ids
 
 
 async def _generate_pdf_answer(
@@ -1275,6 +1480,95 @@ async def chat_with_pdf(
     logger.info("PDF chat response generated with model=%s.", GEMINI_MODEL)
     return {
         "reply": reply,
+        "provider_used": "gemini",
+        "provider": "gemini",
+        "model": GEMINI_MODEL,
+    }
+
+
+@app.post("/chat/with-documents")
+async def chat_with_documents(
+    message: str = Form(...),
+    files: list[UploadFile] = File(default=[]),
+    document_ids: str = Form("[]"),
+    history: str = Form("[]"),
+) -> dict[str, object]:
+    if not files:
+        raise HTTPException(
+            status_code=422,
+            detail="Select at least one PDF to use document chat.",
+        )
+    if not message.strip():
+        for file in files:
+            await file.close()
+        raise HTTPException(status_code=422, detail="Message cannot be blank.")
+    if not GEMINI_API_KEY:
+        for file in files:
+            await file.close()
+        raise HTTPException(
+            status_code=503,
+            detail="Gemini cannot generate an answer because GEMINI_API_KEY is not configured.",
+        )
+    if len(files) > MAX_CHAT_PDF_FILES:
+        for file in files:
+            await file.close()
+        raise HTTPException(
+            status_code=422,
+            detail=f"Select no more than {MAX_CHAT_PDF_FILES} PDFs per question.",
+        )
+
+    try:
+        chat_history = _parse_chat_history(history)
+        resolved_document_ids = _parse_document_ids(document_ids, len(files))
+    except HTTPException:
+        for file in files:
+            await file.close()
+        raise
+
+    documents: list[PdfChatDocument] = []
+    try:
+        for index, file in enumerate(files):
+            filename = (file.filename or f"document-{index + 1}.pdf").strip()
+            try:
+                pages = await _extract_uploaded_pdf(file)
+            except HTTPException as error:
+                raise HTTPException(
+                    status_code=error.status_code,
+                    detail=f"{filename}: {error.detail}",
+                    headers=error.headers,
+                ) from error
+            documents.append(
+                PdfChatDocument(
+                    document_id=resolved_document_ids[index],
+                    filename=filename,
+                    pages=pages,
+                )
+            )
+    finally:
+        for file in files:
+            await file.close()
+
+    try:
+        reply, sources = await _generate_multi_pdf_answer(
+            documents,
+            message.strip(),
+            chat_history,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except ProviderError as error:
+        _log_gemini_failure("generate a multi-document answer", error)
+        raise _gemini_http_exception(error, "process the selected PDFs") from error
+
+    logger.info(
+        "Multi-document chat generated with model=%s, documents=%d, cited_sources=%d.",
+        GEMINI_MODEL,
+        len(documents),
+        len(sources),
+    )
+    return {
+        "reply": reply,
+        "sources": sources,
         "provider_used": "gemini",
         "provider": "gemini",
         "model": GEMINI_MODEL,

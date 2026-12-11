@@ -6,6 +6,7 @@ import {
   FormEvent,
   KeyboardEvent,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -23,30 +24,78 @@ import {
   BookOpen,
   Settings2,
   LoaderCircle,
+  FileText,
 } from "lucide-react";
+import { useRouter } from "next/navigation";
 import AuthGuard from "@/components/auth-guard";
+import { useDocuments } from "../context/DocumentContext";
+import {
+  createDocumentChatFormData,
+  isAssistantSourceCitation,
+  MAX_ASSISTANT_PDF_FILES,
+  resolveAssistantDocuments,
+  toggleDocumentSelection,
+  validateAssistantPdf,
+} from "./document-chat";
+import type {
+  AssistantPdfAttachment,
+  AssistantSourceCitation,
+} from "./document-chat";
 
 type ChatMessage = {
   id: string;
   role: "user" | "assistant";
   content: string;
-  attachmentName?: string;
+  attachmentNames?: string[];
+  sources?: AssistantSourceCitation[];
 };
-
-const MAX_PDF_SIZE_BYTES = 100 * 1024 * 1024;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
 export default function AssistantPage() {
+  const router = useRouter();
+  const { documents, getDocumentFile } = useDocuments();
+  const pdfDocuments = useMemo(
+    () =>
+      documents.filter(
+        (document) =>
+          document.name.toLowerCase().endsWith(".pdf") ||
+          document.type.toLowerCase() === "application/pdf",
+      ),
+    [documents],
+  );
   const [message, setMessage] = useState("");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [selectedPdf, setSelectedPdf] = useState<File | null>(null);
+  const [selectedDocumentIds, setSelectedDocumentIds] = useState<string[]>([]);
+  const [showDocumentPicker, setShowDocumentPicker] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const pdfInputRef = useRef<HTMLInputElement>(null);
+  const activeSelectedDocumentIds = useMemo(
+    () =>
+      selectedDocumentIds.filter((id) =>
+        pdfDocuments.some((document) => document.id === id),
+      ),
+    [pdfDocuments, selectedDocumentIds],
+  );
+  const selectedDocuments = useMemo(
+    () =>
+      resolveAssistantDocuments(
+        pdfDocuments,
+        activeSelectedDocumentIds,
+        getDocumentFile,
+      ),
+    [pdfDocuments, activeSelectedDocumentIds, getDocumentFile],
+  );
+  const unavailableDocuments = selectedDocuments.filter(({ file }) => !file);
+  const availableDocuments = selectedDocuments.filter(
+    (selected): selected is typeof selected & { file: File } =>
+      selected.file !== null,
+  );
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -60,14 +109,41 @@ export default function AssistantPage() {
       return;
     }
 
-    const attachment = selectedPdf;
+    if (unavailableDocuments.length > 0) {
+      setError(
+        "This document is unavailable in this session. Please upload it again from Documents Library.",
+      );
+      return;
+    }
+
+    const attachments: AssistantPdfAttachment[] = [
+      ...availableDocuments.map(({ document, file }) => ({
+        documentId: document.id,
+        file,
+      })),
+      ...(selectedPdf ? [{ documentId: null, file: selectedPdf }] : []),
+    ];
+    if (attachments.length > MAX_ASSISTANT_PDF_FILES) {
+      setError(
+        `Select no more than ${MAX_ASSISTANT_PDF_FILES} PDFs per question.`,
+      );
+      return;
+    }
+    for (const attachment of attachments) {
+      const validationError = validateAssistantPdf(attachment.file);
+      if (validationError) {
+        setError(validationError);
+        return;
+      }
+    }
+
     setMessages((currentMessages) => [
       ...currentMessages,
       {
         id: crypto.randomUUID(),
         role: "user",
         content: text,
-        attachmentName: attachment?.name,
+        attachmentNames: attachments.map(({ file }) => file.name),
       },
     ]);
     setMessage("");
@@ -76,21 +152,19 @@ export default function AssistantPage() {
 
     try {
       const history = messages.map(({ role, content }) => ({ role, content }));
-      let requestBody: FormData | string;
-      if (attachment) {
-        const formData = new FormData();
-        formData.append("message", text);
-        formData.append("history", JSON.stringify(history));
-        formData.append("file", attachment);
-        requestBody = formData;
-      } else {
-        requestBody = JSON.stringify({
+      const requestBody =
+        attachments.length > 0
+          ? createDocumentChatFormData(text, history, attachments)
+          : JSON.stringify({
           message: text,
           history,
         });
-      }
+      const endpoint =
+        attachments.length > 0
+          ? "/chat/with-documents"
+          : "/chat";
       const response = await fetch(
-        `http://127.0.0.1:8000/chat${attachment ? "/with-pdf" : ""}`,
+        `http://127.0.0.1:8000${endpoint}`,
         {
           method: "POST",
           ...(typeof requestBody === "string"
@@ -124,6 +198,10 @@ export default function AssistantPage() {
       if (typeof reply !== "string" || !reply.trim()) {
         throw new Error("The assistant returned an unexpected response.");
       }
+      const sources =
+        isRecord(payload) && Array.isArray(payload.sources)
+          ? payload.sources.filter(isAssistantSourceCitation)
+          : [];
 
       setMessages((currentMessages) => [
         ...currentMessages,
@@ -131,11 +209,9 @@ export default function AssistantPage() {
           id: crypto.randomUUID(),
           role: "assistant",
           content: reply.trim(),
+          sources,
         },
       ]);
-      if (attachment) {
-        setSelectedPdf(null);
-      }
     } catch (requestError) {
       setError(
         requestError instanceof TypeError
@@ -163,17 +239,10 @@ export default function AssistantPage() {
       return;
     }
 
-    if (
-      file.type !== "application/pdf" &&
-      !file.name.toLowerCase().endsWith(".pdf")
-    ) {
+    const validationError = validateAssistantPdf(file);
+    if (validationError) {
       setSelectedPdf(null);
-      setError("Only PDF files can be attached.");
-      return;
-    }
-    if (file.size > MAX_PDF_SIZE_BYTES) {
-      setSelectedPdf(null);
-      setError("PDF files must be 100 MB or smaller.");
+      setError(validationError);
       return;
     }
 
@@ -190,6 +259,8 @@ export default function AssistantPage() {
     setMessages([]);
     setMessage("");
     setSelectedPdf(null);
+    setSelectedDocumentIds([]);
+    setShowDocumentPicker(false);
     setError(null);
   };
 
@@ -241,13 +312,14 @@ export default function AssistantPage() {
               New chat
             </div>
 
-            <Link
-              href="/documents"
-              className="flex items-center gap-3 rounded-xl px-3 py-3 text-sm text-slate-600 hover:bg-slate-50"
+            <button
+              type="button"
+              onClick={() => router.push("/documents")}
+              className="relative z-10 flex w-full cursor-pointer items-center gap-3 rounded-xl px-3 py-3 text-left text-sm text-slate-600 pointer-events-auto hover:bg-slate-50"
             >
               <BookOpen size={17} />
               My documents
-            </Link>
+            </button>
           </div>
 
           <div className="mt-auto border-t border-slate-100 pt-4">
@@ -262,7 +334,7 @@ export default function AssistantPage() {
         <section className="flex min-w-0 flex-1 flex-col">
 
           {/* Header */}
-          <header className="flex h-16 items-center border-b border-slate-200 bg-white px-5 sm:px-8">
+          <header className="flex h-16 items-center justify-between border-b border-slate-200 bg-white px-5 sm:px-8">
 
             <div className="flex items-center gap-3">
               <div className="rounded-lg bg-indigo-50 p-2 text-indigo-600 md:hidden">
@@ -279,6 +351,15 @@ export default function AssistantPage() {
               </div>
             </div>
 
+            <button
+              type="button"
+              onClick={() => router.push("/documents")}
+              aria-label="Open Documents Library"
+              className="relative z-10 inline-flex min-h-10 shrink-0 cursor-pointer items-center gap-2 rounded-lg border border-slate-200 px-3 text-sm font-medium text-slate-600 pointer-events-auto hover:bg-slate-50 md:hidden"
+            >
+              <BookOpen size={17} />
+              <span className="hidden sm:inline">Documents</span>
+            </button>
           </header>
 
           {/* Chat Content */}
@@ -389,11 +470,29 @@ export default function AssistantPage() {
                       }`}
                     >
                       {chatMessage.content}
-                      {chatMessage.attachmentName && (
+                      {chatMessage.attachmentNames &&
+                        chatMessage.attachmentNames.length > 0 && (
                         <span className="mt-2 block text-xs text-indigo-100">
-                          Attached: {chatMessage.attachmentName}
+                          Attached: {chatMessage.attachmentNames.join(", ")}
                         </span>
                       )}
+                      {chatMessage.role === "assistant" &&
+                        chatMessage.sources &&
+                        chatMessage.sources.length > 0 && (
+                          <div className="mt-3 border-t border-slate-100 pt-2 text-xs leading-5 text-slate-500">
+                            <span className="font-semibold text-slate-600">
+                              Sources:{" "}
+                            </span>
+                            {chatMessage.sources.map((source, index) => (
+                              <span key={`${source.document_id}-${source.filename}-${index}`}>
+                                {index > 0 ? "; " : ""}
+                                {source.filename}
+                                {source.pages.length > 0 &&
+                                  ` · Page${source.pages.length > 1 ? "s" : ""} ${source.pages.join(", ")}`}
+                              </span>
+                            ))}
+                          </div>
+                        )}
                     </div>
                   </div>
                 ))}
@@ -429,6 +528,166 @@ export default function AssistantPage() {
                   <AlertCircle size={18} className="mt-0.5 shrink-0" />
                   <span>{error}</span>
                 </p>
+              )}
+
+              <div className="mb-3">
+                <button
+                  type="button"
+                  disabled={isLoading}
+                  aria-expanded={showDocumentPicker}
+                  onClick={() => setShowDocumentPicker((current) => !current)}
+                  className="inline-flex min-h-10 items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 text-sm font-semibold text-slate-700 transition hover:border-indigo-200 hover:bg-indigo-50 hover:text-indigo-700 disabled:opacity-50"
+                >
+                  <BookOpen size={16} />
+                  Add from Documents Library
+                  {activeSelectedDocumentIds.length > 0 && (
+                    <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-xs text-indigo-700">
+                    {activeSelectedDocumentIds.length}
+                    </span>
+                  )}
+                </button>
+
+                {showDocumentPicker && (
+                  <div
+                    className="mt-2 max-h-64 overflow-y-auto rounded-xl border border-slate-200 bg-white p-3 shadow-sm"
+                    role="region"
+                    aria-label="Select documents from Documents Library"
+                  >
+                    {pdfDocuments.length === 0 ? (
+                      <div className="rounded-lg border border-dashed border-slate-200 px-4 py-5 text-center">
+                        <p className="text-sm font-semibold text-slate-700">
+                          No PDF documents available
+                        </p>
+                        <p className="mt-1 text-xs text-slate-500">
+                          Add PDFs to your library, then select them here.
+                        </p>
+                        <Link
+                          href="/documents"
+                          className="mt-3 inline-flex min-h-9 items-center rounded-lg px-3 text-sm font-semibold text-indigo-600 hover:bg-indigo-50"
+                        >
+                          Open Documents Library
+                        </Link>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="space-y-1">
+                          {pdfDocuments.map((document) => {
+                            const isSelected = activeSelectedDocumentIds.includes(
+                              document.id,
+                            );
+                            const isAvailable =
+                              getDocumentFile(document.id) !== null;
+                            const selectionLimitReached =
+                              activeSelectedDocumentIds.length >=
+                              MAX_ASSISTANT_PDF_FILES;
+                            return (
+                              <label
+                                key={document.id}
+                                className="flex cursor-pointer items-start gap-3 rounded-lg px-2 py-2.5 hover:bg-slate-50"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={isSelected}
+                                  disabled={
+                                    isLoading ||
+                                    (!isSelected && selectionLimitReached)
+                                  }
+                                  onChange={() =>
+                                    setSelectedDocumentIds((current) =>
+                                      toggleDocumentSelection(
+                                        current,
+                                        document.id,
+                                      ),
+                                    )
+                                  }
+                                  className="mt-1 h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                                  aria-label={`Select ${document.name}`}
+                                />
+                                <span className="min-w-0 flex-1">
+                                  <span className="block truncate text-sm font-medium text-slate-800">
+                                    {document.name}
+                                  </span>
+                                  <span className="mt-0.5 block text-xs text-slate-500">
+                                    PDF · {formatFileSize(document.size)} ·{" "}
+                                    {isAvailable
+                                      ? "Available in this session"
+                                      : "Unavailable; re-upload required"}
+                                  </span>
+                                </span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                        <p className="mt-2 border-t border-slate-100 pt-2 text-xs text-slate-400">
+                          Select up to {MAX_ASSISTANT_PDF_FILES} PDFs per
+                          question. Files are available only in this browser
+                          session.
+                        </p>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {selectedDocuments.length > 0 && (
+                <div
+                  className="mb-3 flex flex-wrap gap-2"
+                  role="list"
+                  aria-label="Selected library documents"
+                >
+                  {selectedDocuments.map(({ document, file }) => (
+                    <div
+                      key={document.id}
+                      role="listitem"
+                      className={`flex max-w-full items-center gap-2 rounded-xl border px-3 py-2 ${
+                        file
+                          ? "border-indigo-100 bg-indigo-50"
+                          : "border-amber-200 bg-amber-50"
+                      }`}
+                    >
+                      <FileText
+                        size={16}
+                        className={
+                          file
+                            ? "shrink-0 text-indigo-600"
+                            : "shrink-0 text-amber-700"
+                        }
+                      />
+                      <span className="min-w-0">
+                        <span className="block max-w-56 truncate text-xs font-semibold text-slate-800">
+                          {document.name}
+                        </span>
+                        {!file && (
+                          <span className="block max-w-64 text-xs leading-5 text-amber-800">
+                            This document is unavailable in this session.
+                            Please upload it again from Documents Library.
+                            {" "}
+                            <Link
+                              href="/documents"
+                              className="font-semibold underline underline-offset-2"
+                            >
+                              Re-upload
+                            </Link>
+                          </span>
+                        )}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={isLoading}
+                        onClick={() =>
+                          setSelectedDocumentIds((current) =>
+                            current.filter((id) => id !== document.id),
+                          )
+                        }
+                        className="rounded-md p-1 text-slate-500 hover:bg-white hover:text-slate-800 disabled:opacity-50"
+                        aria-label={`Remove ${document.name} from this chat`}
+                        title="Remove document"
+                      >
+                        <X size={15} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
               )}
 
               {selectedPdf && (

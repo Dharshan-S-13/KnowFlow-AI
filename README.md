@@ -12,7 +12,8 @@ It combines document-based AI chat with automated study tools in one platform.
 - Ask questions and receive AI-generated answers.
 - Powered by Google Gemini.
 - Ask questions about uploaded PDF documents.
-- Get answers grounded in document content.
+- Select multiple PDFs from Documents Library and ask questions across them.
+- Get document-grounded answers with filename and page citations.
 
 ### 2. Documents Library
 - Upload and manage learning documents.
@@ -195,8 +196,9 @@ http://localhost:3000
 - Firebase Firestore stores user profiles and document metadata.
 - PDF file contents are not permanently stored in cloud storage.
 - Documents Library currently retains uploaded PDF files in browser memory during the active session.
-- Learning Studio can access those files through shared application context.
+- AI Assistant and Learning Studio can access those files through shared application context.
 - After a browser refresh or sign-out, files may need to be uploaded again.
+- Multi-document Assistant requests send the selected PDF files directly to the local FastAPI backend for in-memory processing; the backend does not persist them.
 - Direct PDF upload in Learning Studio is supported.
 - Firebase Storage and Supabase are not currently configured.
 
@@ -237,7 +239,6 @@ git status
 
 - Persistent document storage.
 - OCR for handwritten notes and scanned PDFs.
-- Multi-document AI conversations.
 - Flashcard generation.
 - Mock examination system.
 - Revision timetable.

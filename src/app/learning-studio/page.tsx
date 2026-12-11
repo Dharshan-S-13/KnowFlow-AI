@@ -14,6 +14,7 @@ import {
   Check,
   Copy,
   FileText,
+  FolderOpen,
   GraduationCap,
   LoaderCircle,
   Minus,
@@ -1022,23 +1023,32 @@ export default function LearningStudioPage() {
               </div>
 
               {sourceMode === "library" && pdfDocuments.length > 0 ? (
-                <select
-                  id="learning-document"
-                  value={selectedDocument?.id ?? ""}
-                  disabled={isLoading}
-                  onChange={(event) => {
-                    setSelectedDocumentId(event.target.value);
-                    clearGeneratedNotes();
-                  }}
-                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-3 text-sm text-slate-800 outline-none transition focus:border-indigo-400 focus:ring-4 focus:ring-indigo-100"
-                >
-                  {pdfDocuments.map((document) => (
-                    <option key={document.id} value={document.id}>
-                      {document.name}
-                      {document.file ? "" : " — re-upload required"}
-                    </option>
-                  ))}
-                </select>
+                <>
+                  <select
+                    id="learning-document"
+                    value={selectedDocument?.id ?? ""}
+                    disabled={isLoading}
+                    onChange={(event) => {
+                      setSelectedDocumentId(event.target.value);
+                      clearGeneratedNotes();
+                    }}
+                    className="w-full rounded-xl border border-slate-200 bg-white px-3 py-3 text-sm text-slate-800 outline-none transition focus:border-indigo-400 focus:ring-4 focus:ring-indigo-100"
+                  >
+                    {pdfDocuments.map((document) => (
+                      <option key={document.id} value={document.id}>
+                        {document.name}
+                        {document.file ? "" : " — re-upload required"}
+                      </option>
+                    ))}
+                  </select>
+                  <Link
+                    href="/documents"
+                    className="mt-2 inline-flex min-h-9 items-center gap-2 rounded-lg px-2 text-xs font-semibold text-indigo-600 transition hover:bg-indigo-50 hover:text-indigo-800"
+                  >
+                    <FolderOpen size={15} />
+                    Open Documents Library
+                  </Link>
+                </>
               ) : sourceMode === "library" ? (
                 <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-4">
                   <p className="text-sm font-semibold text-slate-700">
